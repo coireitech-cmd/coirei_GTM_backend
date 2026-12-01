@@ -76,6 +76,7 @@ _PROFILES: dict[str, tuple[str, re.Pattern[str], frozenset[str]]] = {
         {"p", "reel", "reels", "explore", "accounts", "stories"})),
     "youtube.com": ("youtube", re.compile(r"/(?P<id>@[^/]+|(?:channel|c|user)/[^/]+)"),
                     frozenset()),
+    "tiktok.com": ("tiktok", re.compile(r"/(?P<id>@[^/]+)"), frozenset()),
     "producthunt.com": ("producthunt", re.compile(r"/(?P<id>products/[^/]+)"), frozenset()),
     "glassdoor.com": ("glassdoor", re.compile(r"EI_IE(?P<id>\d+)"), frozenset()),
     "pitchbook.com": ("pitchbook", re.compile(r"/profiles/(?P<id>company/[0-9-]+)"), frozenset()),

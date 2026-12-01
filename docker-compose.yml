@@ -18,6 +18,7 @@ x-app: &app
     GTM__DATABASE__URL: postgresql+psycopg://gtm:gtm@postgres:5432/gtm_crawler
     GTM__IDENTITY__USER_AGENT_CONTACT: ${GTM_CONTACT:-}
     GTM__SEARCH__API_KEY: ${EXA_API_KEY:-}
+    GTM__SEARCH__TAVILY_API_KEY: ${TAVILY_API_KEY:-}
     GTM__API__TOKEN: ${GTM_API_TOKEN:-}
   volumes:
     - rawdata:/data/raw

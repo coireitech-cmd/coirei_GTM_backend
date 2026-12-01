@@ -505,6 +505,7 @@ searches to do (docs/ad-intelligence-design.md).
 gtm-market request.json --markdown       # one run in this process
 gtm-market --ad-checklist 7 --markdown   # crawled company 7: which competitors' ads to capture, links
 gtm-market --import-ads ads.json --operator "Asha" --screenshots shots/   # captured ads
+gtm-market --import-reviews reviews.csv --operator "Asha" --company 7   # exported reviews, company 7 only
 curl -X POST localhost:8000/v1/market/research -H 'content-type: application/json'      -d '{"mode": "industry", "subject": "CRM software", "geography": "India"}'
 ```
 
@@ -914,6 +915,96 @@ contradicts ("same problem: no"), no reasoning.
 companies at once, with each run's own warnings (failed searches, unread
 listing pages, candidates the model gave no class, a kind of competitor never
 found), to check a change against varied companies, not just one.
+
+### Competitor analysis
+
+Once the user has approved competitors, an `analysis` job
+(`POST /v1/companies/{id}/competitors/analyse`, `analysis.py`; 409 until one is
+approved) reads each into a pack (`competitor_pack`). The first
+`analysis.max_full` (5; direct first, then by score) have their site crawled
+(`external.competitor_max_pages`; a crawl of theirs at most `reuse_days` (14)
+old is reused) with a little outside research (`max_search_pages`,
+`max_reference_pages`: 6 each) and are profiled the way the company is; never
+their own competitors, and no onboarding questions. The rest are described from
+what discovery read (`tier` `light`). A pack's facets, every fact
+`{value, citations, status, note}`:
+
+| Facet | From |
+|---|---|
+| `business`, `pricing`, `positioning` | the model's profile of its site (`profile.py`) and its dated announcements |
+| `funnel`, `trust` | rules over its stored pages (`funnel.py`): page purposes, calls to action, forms (never submitted), lead magnets, booking tools, free trial and demo, the journey from its home page, observed speed and mobile readiness; logos, certifications, testimonials, awards |
+| `content`, `channels` | its sitemap (`crawl_url.lastmod`) and pages (`content.py`): content by type, how much it published in 90 and 365 days, recurring topics (a keyword count), comparison pages, feeds and newsletters; the social platforms it links to |
+| `reputation` | its pages' structured data, review-site pages already fetched, then one search's snippets (`reputation.py`): rating, count, source, as of |
+| `ads` | ads imported with `gtm-market --import-ads` |
+| `social` | `social.py` (spec F): accounts (given by the user > imported > linked from its site), posts per platform with media, hashtags, calls to action and a closed category (educational, product promotion, testimonial, case study, brand awareness, offer, industry update, founder-led, user-generated), frequency, public engagement per platform (never mixed across platforms), most-engaged posts, changes since the last analysis, and what is private |
+
+Social sources are permitted ones only: Instagram Business Discovery (Graph
+API; `[instagram]` token, or the company's connected Instagram account),
+YouTube's API, the search provider's copies of posts, and posts an operator
+imports (`gtm-market --import-posts posts.json --operator NAME`: captured by
+hand or exported from a licensed listening tool; JSON `{"captured_at",
+"competitors": [{"domain", "profiles": {platform: url}, "posts": [{"platform",
+"url", "published", "caption", "media", "likes", "comments", "shares", "views",
+"source_tool"}]}]}`). A user gives a competitor's profiles with `PUT
+.../competitors` `{"action": "profiles", "profiles": {"Instagram": url}}`.
+
+Users connect their own accounts (`connect.py`, `[integrations]`): `POST
+/v1/companies/{id}/integrations/{meta|google|linkedin}/start` returns the
+consent URL; the provider returns to `/v1/integrations/{provider}/callback`,
+then to `integrations.frontend_return_url`. `GET .../integrations` lists them
+(never tokens), `DELETE .../integrations/{id}` revokes and forgets one. Tokens
+are Fernet-encrypted. The analysis view's `you_social` is the company's own
+column: public metrics read like a competitor's, and `private` (reach, saves,
+shares, impressions, watch time, audience) shown only to the company and never
+compared. Meta, Google (sensitive YouTube Analytics scope) and LinkedIn
+(Community Management API) each review the app before users outside its test
+users can connect.
+
+What is not public is `unavailable` with the reason, never estimated:
+negotiated prices, discounts and contract values; traffic and rankings; a
+competitor's social reach, impressions, saves and audience. Then the two views:
+the founder grid (rules only; the company and each competitor across identity,
+offering, customers, pricing, positioning, funnel, ratings, content and
+overlap), and with a model a battlecard per crawled competitor and a
+positioning map, written only from the packs' cited facts (an uncited item, or
+a figure no fact has, is dropped; where-you-win, talk tracks and open angles are
+`inferred`). `GET /v1/companies/{id}/competitors/analysis` serves them;
+`.../analysis/{domain}` one competitor's whole pack and battlecard.
+`scripts/competitor_analysis_report.py analysis.json out.html [out.pdf]`
+renders them as a report (with the `GET .../voice` body saved under `"voice"`,
+section G is the voice of customer).
+
+**Voice of customer** (`voice.py` collects, `voc.py` reads;
+docs/superpowers/specs/2026-11-27-voc-strategy-design.md).
+`POST /v1/companies/{id}/voice` (409 until a competitor is approved) queues a
+`voc` job that collects what customers say about the company and each approved
+competitor:
+
+- review-site and forum search results (their snippets);
+- review pages robots.txt allows (a page it forbids gives its snippet only, never
+  the search provider's copy);
+- the App Store reviews feed, YouTube comments through the official API, and
+  Google reviews of a local business when `GTM__VOC__PLACES_API_KEY` is set;
+- reviews an operator imports with
+  `gtm-market --import-reviews reviews.csv --operator NAME --company ID` (CSV
+  or JSON: `domain, source, url, posted_at, rating, scale, text`). They are
+  private to that company: they never appear in the report of a company that has
+  the reviewed domain as a competitor (unless the same words are also found in
+  public).
+
+Who wrote a review is never stored. Reviews collected in public are kept per company
+domain (shared by every company that has it as a competitor) and `gtm-crawl --prune` deletes
+them after `voc.retention_days` (YouTube and Google ones, and the cached tags
+quoting any review, after `voc.short_retention_days`). Vendor replies and
+reviewer lines (name, title, company size) on a review page are not kept.
+The model tags each review once (cached) as a pain,
+a praise or neither, with its aspect from a closed list (business or consumer)
+and a quote that must be the review's own words. Code does the counting.
+`GET /v1/companies/{id}/voice` serves, per party, the pains and praise by
+aspect with their shares and latest quotes (`thin` under `voc.min_items`
+opinions), the aspect-by-party table, `openings` (what rivals' customers
+complain of and yours do not) and `risks` (your customers' complaints a rival
+is praised for).
 
 ## Parsing
 

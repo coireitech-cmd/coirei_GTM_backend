@@ -47,6 +47,8 @@ from ..fetch.http import build_user_agent
 from ..log import configure_logging
 from ..rawstore import make_rawstore
 from ..search import make_search
+from ..social import PostImportError, import_posts
+from ..voice import ReviewImportError, import_reviews
 from .ads import (
     AdImportError,
     capture_checklist,
@@ -253,7 +255,19 @@ def main(argv: list[str] | None = None) -> int:
         metavar="FILE",
         help="store manually captured competitor ads (JSON, market.ads)",
     )
-    parser.add_argument("--operator", help="who captured the ads (required with --import-ads)")
+    parser.add_argument("--import-posts", type=Path, metavar="FILE",
+                        help="store competitors' social posts and profiles captured by hand "
+                             "or exported from a licensed listening tool (JSON, social.py)")
+    parser.add_argument("--import-reviews", type=Path, metavar="FILE",
+                        help="store customer reviews exported by the company or from its own "
+                             "review-site account (CSV or JSON, voice.py; reviewer names "
+                             "are dropped), for --company only")  # fmt: skip
+    parser.add_argument("--company", type=int, metavar="COMPANY_ID",
+                        help="with --import-reviews: the company the reviews are imported "
+                             "for; only its voice of customer shows them (required)")  # fmt: skip
+    parser.add_argument("--operator", help="who captured the ads, posts or reviews (required "
+                                           "with --import-ads, --import-posts and "
+                                           "--import-reviews)")  # fmt: skip
     parser.add_argument("--screenshots", type=Path, metavar="DIR",
                         help="folder of the screenshots the import file names")  # fmt: skip
     parser.add_argument("--ad-checklist", type=int, metavar="COMPANY_ID",
@@ -262,14 +276,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--country", default="IN",
                         help="ad library country for --ad-checklist (default IN)")  # fmt: skip
     args = parser.parse_args(argv)
-    modes = (args.request, args.verify, args.import_ads, args.ad_checklist)
+    modes = (args.request, args.verify, args.import_ads, args.import_posts, args.import_reviews,
+             args.ad_checklist)  # fmt: skip
     if sum(x is not None for x in modes) != 1:
-        parser.error("give a request file, --verify RESEARCH_ID, --import-ads FILE or "
-                     "--ad-checklist COMPANY_ID")  # fmt: skip
+        parser.error("give a request file, --verify RESEARCH_ID, --import-ads FILE, "
+                     "--import-posts FILE, --import-reviews FILE or --ad-checklist "
+                     "COMPANY_ID")  # fmt: skip
     if args.import_ads is not None:
         if not args.operator:
             parser.error("--import-ads needs --operator")
         return _import(args)
+    if args.import_posts is not None:
+        if not args.operator:
+            parser.error("--import-posts needs --operator")
+        return _import_posts(args)
+    if args.import_reviews is not None:
+        if not args.operator:
+            parser.error("--import-reviews needs --operator")
+        if args.company is None:
+            parser.error("--import-reviews needs --company")
+        return _import_reviews(args)
     if args.ad_checklist is not None:
         if not re.fullmatch(r"[A-Z]{2}", args.country):
             parser.error("--country is a two-letter country code, e.g. IN")
@@ -345,6 +371,35 @@ def _import(args: argparse.Namespace) -> int:
         return 2
     if ocr is not None and not ocr.available:
         result["ocr"] = ocr.reason
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _import_posts(args: argparse.Namespace) -> int:
+    """``--import-posts``: exit 0 stored (or already stored), 2 refused (nothing stored)."""
+    try:
+        settings = load_settings(args.config)
+        configure_logging(settings.logging, secrets=secret_values(settings))
+        result = import_posts(make_engine(settings.database), args.import_posts.read_bytes(),
+                              operator=args.operator)  # fmt: skip
+    except (ConfigError, OSError, PostImportError, DBAPIError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _import_reviews(args: argparse.Namespace) -> int:
+    """``--import-reviews``: exit 0 stored (or already stored), 2 refused (nothing stored)."""
+    try:
+        settings = load_settings(args.config)
+        configure_logging(settings.logging, secrets=secret_values(settings))
+        result = import_reviews(make_engine(settings.database), args.import_reviews.read_bytes(),
+                                args.import_reviews.name, operator=args.operator,
+                                organization_id=args.company)  # fmt: skip
+    except (ConfigError, OSError, ReviewImportError, DBAPIError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
 

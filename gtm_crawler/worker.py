@@ -38,13 +38,14 @@ from .config import ConfigError, Settings, load_settings, secret_values
 from .db import make_engine
 from .domain import JobState
 from .fetch.http import build_user_agent
-from .jobs import JobStore
+from .jobs import JobStore, QueueFull
 from .log import configure_logging
 from .market.runner import process_run
 from .market.store import MarketStore
 from .metrics import CRAWL_JOBS, WORKER_LAST_SEEN, serve_metrics
 from .pipeline import job_result, run_job
 from .tracing import continue_trace, span
+from .urls import InvalidUrl
 from .versions import current_versions
 
 log = logging.getLogger(__name__)
@@ -235,10 +236,46 @@ async def _process_job(
             log.error("job.release_failed", extra={"job_id": job.id, "error": str(exc.orig)})
             return "interrupted"  # the lease expires and the job resumes
         return "released"
-    error = None
-    if status == JobState.FAILED:  # the company's own site could not be crawled: say why
-        error = f"site crawl failed: {(out.get('stats') or {}).get('stop_reason') or 'unknown'}"
-    return await finish(status, job_result(out), error)
+    error = failure_text(getattr(job, "kind", "crawl"), out) if status == JobState.FAILED else None
+    outcome = await finish(status, job_result(out), error)
+    if outcome == JobState.COMPLETED:
+        await asyncio.to_thread(chain, jobs, settings, job)
+    return outcome
+
+
+# What runs on its own once a job of a kind completes (the thin chain to the strategy:
+# the user's gates are before the analysis).
+NEXT = {"analysis": "voc", "voc": "strategy"}
+
+
+def chain(jobs: JobStore, settings: Settings, job: Any) -> Any | None:
+    """Queue the job that follows a completed ``job`` (``NEXT``); the new job, or None.
+
+    Nothing is queued over the company's other unfinished job (a refresh the user asked
+    for meanwhile): progress then shows the step not started. A chain that cannot queue
+    never fails the job that finished."""
+    kind = NEXT.get(getattr(job, "kind", "crawl"))
+    if kind is None:
+        return None
+    try:
+        queued, created = jobs.create(job.root_url, settings.urls, kind=kind, actor="chain")
+    except (DBAPIError, InvalidUrl, QueueFull) as exc:
+        log.warning("chain.failed", extra={"job_id": job.id, "next": kind, "error": str(exc)})
+        return None
+    if not created or queued.kind != kind:
+        log.info("chain.skipped", extra={"job_id": job.id, "next": kind,
+                                         "active_job_id": queued.id})  # fmt: skip
+        return None
+    log.info("chain.queued", extra={"job_id": job.id, "next": kind, "next_job_id": queued.id})
+    return queued
+
+
+def failure_text(kind: str, out: dict[str, Any]) -> str:
+    """Why a job that ran to its end failed: a crawl or refresh, that the company's own
+    site could not be crawled; another kind, its own name."""
+    reason = (out.get("stats") or {}).get("stop_reason") or "unknown"
+    what = "site crawl" if kind in ("crawl", "refresh") else kind
+    return f"{what} failed: {reason}"
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Connection, Engine, create_engine
+from sqlalchemy import Connection, Engine, create_engine, update
 from sqlalchemy.exc import OperationalError
 
 TEST_DATABASE_URL = os.environ.get(
@@ -36,6 +36,19 @@ def engine() -> Iterator[Engine]:
     command.upgrade(cfg, "head")
     yield eng
     eng.dispose()
+
+
+@pytest.fixture(autouse=True)
+def no_job_left_queued(request: pytest.FixtureRequest) -> Iterator[None]:
+    """A completed analysis or voc job queues its follow-up (worker.chain); one a test
+    leaves queued would be claimed by a later test's worker instead of its own job."""
+    yield
+    if "engine" in request.fixturenames:
+        from gtm_crawler.db.models import CrawlJob
+
+        with request.getfixturevalue("engine").begin() as connection:
+            connection.execute(update(CrawlJob).where(CrawlJob.status == "queued")
+                               .values(status="failed"))  # fmt: skip
 
 
 @pytest.fixture

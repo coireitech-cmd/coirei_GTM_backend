@@ -48,6 +48,8 @@ def card(c: dict[str, Any]) -> str:
     )  # fmt: skip
     if any(f.get("how") == "alternative" for f in c.get("found_by", [])):
         found += "<li>the business profile names it as what buyers use instead</li>"
+    if any(f.get("how") == "crawl" for f in c.get("found_by", [])):
+        found += "<li>the company's own crawl named it as a rival</li>"
     score = "" if c.get("score") is None else f"{c['score']:.2f}"
     checks = "".join(f"<li>{esc(x)}</li>" for x in c.get("checks") or [])
     return f"""<section class=card>

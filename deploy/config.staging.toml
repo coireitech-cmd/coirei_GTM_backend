@@ -6,7 +6,8 @@
 # container env), never here:
 #   GTM__DATABASE__URL                 PostgreSQL URL with credentials
 #   GTM__API__TOKEN                    API bearer token (GTM__API__PREVIOUS_TOKEN while rotating)
-#   GTM__SEARCH__API_KEY               Exa key (search is off while it is empty)
+#   GTM__SEARCH__TAVILY_API_KEY        Tavily key (asked before Exa)
+#   GTM__SEARCH__API_KEY               Exa key (search is off while both are empty)
 #   GTM__IDENTITY__USER_AGENT_CONTACT  where site operators reach us (not secret, but required)
 # The staging profile (the same checks as prod) refuses to start without the
 # token, the contact, a non-development database URL and a statement timeout, or with DEBUG logging.

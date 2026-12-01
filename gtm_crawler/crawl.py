@@ -83,7 +83,7 @@ from .parse import ParsedPage, parse_page
 from .parse.fingerprint import hamming_distance
 from .parse.structured import structured_urls
 from .policy import Decision, PolicyEngine
-from .priority import Prioritizer
+from .priority import Prioritizer, parse_lastmod
 from .rawstore import RawStoreError, make_rawstore
 from .robots import RobotsCache, RobotsStatus
 from .search import (
@@ -486,7 +486,8 @@ class _Crawl:
                 u.url, 1, sitemap_priority=u.priority, in_sitemap=True, lastmod=u.lastmod
             )
             entries.append(FrontierEntry(u.url, 1, sum(signals.values()), "sitemap",
-                                         signals=signals))  # fmt: skip
+                                         signals=signals,
+                                         lastmod=parse_lastmod(u.lastmod)))  # fmt: skip
         await self._enqueue(entries)
         return {
             "fetched": len(found.fetched),

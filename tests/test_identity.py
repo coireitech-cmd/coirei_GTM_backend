@@ -59,6 +59,8 @@ def test_normalization_does_not_collapse_distinct_names(a: str, b: str) -> None:
          ("glassdoor", "1234")),
         ("https://pitchbook.com/profiles/company/12345-67", ("pitchbook", "company/12345-67")),
         ("https://angel.co/company/acme", ("wellfound", "company/acme")),
+        ("https://www.tiktok.com/@AcmeHQ", ("tiktok", "@acmehq")),
+        ("https://www.tiktok.com/@acmehq/video/123", ("tiktok", "@acmehq")),
         # Not company profiles.
         ("https://www.linkedin.com/in/jane-doe", None),
         ("https://www.linkedin.com/shareArticle?url=x", None),
@@ -69,6 +71,7 @@ def test_normalization_does_not_collapse_distinct_names(a: str, b: str) -> None:
         ("https://www.facebook.com/sharer.php?u=x", None),
         ("https://www.producthunt.com/posts/acme-2", None),
         ("https://www.youtube.com/watch?v=abc", None),
+        ("https://www.tiktok.com/tag/acme", None),
         ("https://example.com/company/acme", None),
         ("not a url", None),
     ],

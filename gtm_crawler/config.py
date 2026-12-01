@@ -23,10 +23,12 @@ configuration snapshots.
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import ipaddress
 import logging
 import os
+import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
@@ -400,14 +402,17 @@ class SourceSettings:
 
 @dataclass(frozen=True)
 class SearchSettings:
-    """External search (Exa). Disabled while ``api_key`` is empty.
+    """External search: Tavily, then Exa. Disabled while both keys are empty.
 
-    Set the key through the environment (``GTM__SEARCH__API_KEY``) rather
-    than a config file; it is never stored with crawl records.
+    Set the keys through the environment (``GTM__SEARCH__TAVILY_API_KEY``,
+    ``GTM__SEARCH__API_KEY`` for Exa) rather than a config file; they are never
+    stored with crawl records.
     """
 
-    api_key: Secret = Secret("")
+    api_key: Secret = Secret("")  # Exa
     endpoint: str = "https://api.exa.ai/search"
+    tavily_api_key: Secret = Secret("")
+    tavily_endpoint: str = "https://api.tavily.com"
     timeout: float = 20.0
     results_per_query: int = 10
     # Retries per query for network errors, 429 and 5xx (jittered backoff, or
@@ -418,13 +423,16 @@ class SearchSettings:
     # Gap-query budget per crawl (spec section 14); further planned queries are
     # skipped. Competitor queries have their own (external.max_competitor_queries).
     max_queries_per_crawl: int = 10
+    # Hours a discovery search's answer is reused (0: never); a rerun that day costs
+    # no search credits.
+    cache_hours: float = 24.0
     # A provider failing this many queries in a row is skipped for the cooldown.
     circuit_failure_threshold: int = 3
     circuit_cooldown_seconds: float = 300.0
 
     def __post_init__(self) -> None:
         _secrets(self)
-        _require_positive(self, "search", allow_zero=("max_retries",))
+        _require_positive(self, "search", allow_zero=("max_retries", "cache_hours"))
 
 
 @dataclass(frozen=True)
@@ -480,6 +488,142 @@ class DiscoverySettings:
 
     def __post_init__(self) -> None:
         _require_positive(self, "discovery", allow_zero=("min_score",))
+
+
+@dataclass(frozen=True)
+class AnalysisSettings:
+    """Competitor analysis of the approved competitors (``analysis.py``, approved
+    2026-11-14): the first ``max_full`` get their site crawled and profiled (a crawl of
+    theirs at most ``reuse_days`` old is reused), each with this much outside research;
+    the rest are described from what discovery read."""
+
+    max_full: int = 5
+    reuse_days: int = 14
+    max_search_pages: int = 6
+    max_reference_pages: int = 6
+    # Marketing (spec E): searches per crawled competitor for its LinkedIn, Instagram,
+    # Facebook and X posts, and buyer searches per job for share of search.
+    max_social_queries: int = 4
+    share_queries: int = 10
+
+    def __post_init__(self) -> None:
+        _require_positive(self, "analysis", allow_zero=("max_search_pages", "max_reference_pages",
+                                                        "max_social_queries", "share_queries"))
+
+
+@dataclass(frozen=True)
+class VocSettings:
+    """Voice of Customer (``voice.py``, ``voc.py``): per party (the company, each approved
+    competitor) up to ``max_pages`` review pages read and ``max_items_per_party`` reviews
+    kept, ``max_tagged`` of them tagged; under ``min_items`` tagged a party is thin.
+    Google Places reviews are read only with a key (``GTM__VOC__PLACES_API_KEY``).
+    ``gtm-crawl --prune`` deletes reviews older than ``retention_days``, those from
+    YouTube and Google (their API terms limit caching) after ``short_retention_days``."""
+
+    max_pages: int = 6
+    max_items_per_party: int = 200
+    max_tagged: int = 120
+    min_items: int = 10
+    places_api_key: Secret = Secret("")
+    places_endpoint: str = "https://places.googleapis.com/v1"
+    timeout: float = 20.0
+    retention_days: int = 90
+    short_retention_days: int = 30
+
+    def __post_init__(self) -> None:
+        _secrets(self)
+        _require_positive(self, "voc")
+
+
+@dataclass(frozen=True)
+class YoutubeSettings:
+    """The YouTube Data API v3 (official; a competitor's public uploads). Disabled while
+    the key is empty; set it through the environment (``GTM__YOUTUBE__API_KEY``)."""
+
+    api_key: Secret = Secret("")
+    endpoint: str = "https://www.googleapis.com/youtube/v3"
+    timeout: float = 20.0
+    # Uploads read per competitor (one page of playlistItems: at most 50).
+    max_videos: int = 50
+
+    def __post_init__(self) -> None:
+        _secrets(self)
+        _require_positive(self, "youtube")
+        if self.max_videos > 50:
+            raise ConfigError("youtube.max_videos must be at most 50")
+
+
+@dataclass(frozen=True)
+class InstagramSettings:
+    """Instagram Business Discovery (official Graph API; a competitor professional
+    account's public posts, likes and comments), asked as the Instagram professional
+    account ``ig_user_id`` with its token. Disabled while the token is empty; set it
+    through the environment (``GTM__INSTAGRAM__ACCESS_TOKEN``)."""
+
+    ig_user_id: str = ""
+    access_token: Secret = Secret("")
+    endpoint: str = "https://graph.facebook.com"
+    api_version: str = "v21.0"
+    timeout: float = 20.0
+    # Latest posts read per competitor.
+    max_posts: int = 25
+
+    def __post_init__(self) -> None:
+        _secrets(self)
+        _require_positive(self, "instagram")
+        if self.max_posts > 100:
+            raise ConfigError("instagram.max_posts must be at most 100")
+        if not re.fullmatch(r"v\d+\.\d+", self.api_version):
+            raise ConfigError("instagram.api_version looks like v21.0")
+
+
+def _https_or_local(url: str) -> bool:
+    return url.startswith("https://") or re.match(r"http://(?:localhost|127\.0\.0\.1)(?::|/|$)",
+                                                  url) is not None  # fmt: skip
+
+
+@dataclass(frozen=True)
+class IntegrationsSettings:
+    """Users connecting their own social accounts (OAuth; connect.py): Meta (Instagram
+    and Facebook Pages), Google (YouTube) and LinkedIn (company pages). Off until
+    ``encryption_key`` is set (a Fernet key: tokens are stored encrypted with it) and
+    ``public_base_url`` (where the providers send the browser back: this API). A
+    provider is on when its client id and secret are also set. Set every secret through
+    the environment (``GTM__INTEGRATIONS__ENCRYPTION_KEY``, ``..._META_CLIENT_SECRET``)."""
+
+    encryption_key: Secret = Secret("")
+    public_base_url: str = ""
+    # Where the browser lands after connecting (the frontend), with ?connected= or ?error=.
+    frontend_return_url: str = ""
+    meta_client_id: str = ""
+    meta_client_secret: Secret = Secret("")
+    google_client_id: str = ""
+    google_client_secret: Secret = Secret("")
+    linkedin_client_id: str = ""
+    linkedin_client_secret: Secret = Secret("")
+    graph_version: str = "v21.0"
+    linkedin_version: str = "202411"
+    timeout: float = 20.0
+
+    def __post_init__(self) -> None:
+        _secrets(self)
+        _require_positive(self, "integrations")
+        for name in ("public_base_url", "frontend_return_url"):
+            url = getattr(self, name)
+            if url and not _https_or_local(url):
+                raise ConfigError(f"integrations.{name}: https, or http on localhost only")
+        if not re.fullmatch(r"v\d+\.\d+", self.graph_version):
+            raise ConfigError("integrations.graph_version looks like v21.0")
+        if not re.fullmatch(r"\d{6}", self.linkedin_version):
+            raise ConfigError("integrations.linkedin_version looks like 202411")
+        if self.encryption_key:
+            try:
+                key = base64.urlsafe_b64decode(str(self.encryption_key).encode())
+            except ValueError:
+                key = b""
+            if len(key) != 32:
+                raise ConfigError("integrations.encryption_key must be a Fernet key "
+                                  "(32 url-safe base64 bytes)")  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -796,6 +940,11 @@ class Settings:
     search: SearchSettings = field(default_factory=SearchSettings)
     external: ExternalSettings = field(default_factory=ExternalSettings)
     discovery: DiscoverySettings = field(default_factory=DiscoverySettings)
+    analysis: AnalysisSettings = field(default_factory=AnalysisSettings)
+    voc: VocSettings = field(default_factory=VocSettings)
+    youtube: YoutubeSettings = field(default_factory=YoutubeSettings)
+    instagram: InstagramSettings = field(default_factory=InstagramSettings)
+    integrations: IntegrationsSettings = field(default_factory=IntegrationsSettings)
     assessment: AssessmentSettings = field(default_factory=AssessmentSettings)
     worker: WorkerSettings = field(default_factory=WorkerSettings)
     api: ApiSettings = field(default_factory=ApiSettings)

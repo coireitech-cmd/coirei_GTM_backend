@@ -38,18 +38,19 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import re
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, TypeVar
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Engine, delete, insert, select
+from sqlalchemy import Engine, delete, func, insert, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -73,7 +74,7 @@ from .jobs import JobStore
 from .market.collect import Collector
 from .market.models import Budget, RetrievalStatus
 from .profile import _G, _I, _M, _P, _R, _S, _call, _enum, _part_system, _stored, _tag
-from .search import PageContents, SearchError, competitor_queries, make_search
+from .search import PageContents, SearchError, SearchResult, competitor_queries, make_search
 from .urls import InvalidUrl, registrable_domain, url_host
 
 log = logging.getLogger(__name__)
@@ -84,6 +85,11 @@ JUDGE_VERSION = "discovery-judge-9"
 STAGES = ("hypotheses", "search", "extract", "profile", "classify", "done")
 # The user's review: company_verification rows of this section and field, keyed by domain.
 REVIEW_SECTION, REVIEW_FIELD = "competitors", "discovered_competitor"
+# A competitor's social profiles as the user gave them (social.py), same section.
+PROFILES_FIELD = "competitor_profiles"
+# identity.external_id source type -> platform (content.SOCIAL; not imported: a cycle).
+_PLATFORMS = {"linkedin": "LinkedIn", "instagram": "Instagram", "facebook": "Facebook",
+              "youtube": "YouTube", "x": "X", "tiktok": "TikTok"}  # fmt: skip
 
 # Searched with includeDomains: where software is listed, reviewed and compared, and the
 # marketplaces of the big platforms. Their pages name candidates; they are never one.
@@ -201,7 +207,11 @@ def subject_of(bip: dict[str, Any], dossier: dict[str, Any]) -> Subject:
         unconfirmed.insert(0, "products_services")
     exclude = {t.casefold() for k in ("customer", "investor") for t in
                texts(fields.get(k, {}).get("value"))}  # fmt: skip
-    known = [{"name": c["name"], "domain": c.get("domain"), "basis": c.get("evidence_basis")}
+    # The crawl's rivals come from third-party lists, and a name it could not place took
+    # the list's own domain ("Academy" on zendesk.com, "AI" on omidsaffari.com): a domain
+    # only when it is the name's.
+    known = [{"name": c["name"], "basis": c.get("evidence_basis"),
+              "domain": d if (d := c.get("domain")) and name_fits(c["name"], d) else None}
              for c in dossier.get("competitors", []) if c.get("name")]  # fmt: skip
     return Subject(bip["company_id"], name, domain, offerings, facts, unconfirmed, exclude,
                    known)  # fmt: skip
@@ -617,8 +627,11 @@ def listing_candidates(
         # never another company's domain a search for the name finds (orsa.se).
         publisher = _domain(hit.url) or ""
         itself = _key(name) == _key(publisher.split(".")[0])
-        if itself and _DIRECTORY_PATH.search(urlsplit(hit.url).path):
-            continue  # a directory's page on the company ("/competitors/acme") names itself
+        # A directory's page on the company ("/competitors/acme") names itself; and a
+        # publisher's news post (sting.co on a startup it backs) is not it as an option.
+        if itself and (_DIRECTORY_PATH.search(urlsplit(hit.url).path)
+                       or item.get("named_as") != "alternative"):  # fmt: skip
+            continue
         domain = link_domain(name, links, {subject.domain, publisher}) or (
             publisher if itself else None
         )
@@ -775,6 +788,18 @@ def _cached_call(engine: Engine, settings: Settings, reader: PageReader, version
     return built
 
 
+def user_profiles(engine: Engine, organization_id: int) -> dict[str, dict[str, str]]:
+    """Per competitor domain, the social profiles the user gave (the latest per domain)."""
+    v = CompanyVerification
+    with engine.connect() as conn:
+        rows = conn.execute(
+            select(v.item_key, v.value)
+            .where(v.organization_id == organization_id, v.field == PROFILES_FIELD)
+            .order_by(v.id)
+        ).all()  # fmt: skip
+    return {r.item_key: dict(r.value or {}) for r in rows}
+
+
 def reviews(engine: Engine, organization_id: int) -> dict[str, dict[str, Any]]:
     """The user's latest review per domain."""
     v = CompanyVerification
@@ -811,7 +836,7 @@ async def discover(engine: Engine, settings: Settings, job: Any, owner: str, sta
     if provider is None:
         out["discovery"] = {"status": "disabled", "reason": "no search API key"}
         return await _finish(engine, job, owner, stage, out)
-    search = _LoggedSearch(provider, engine, job.id)
+    search = _LoggedSearch(provider, engine, job.id, settings.search.cache_hours)
     reader = PageReader(replace(settings.llm, timeout=settings.llm.profile_timeout))
     collector = _LoggedCollector(settings, Budget(max_content_bytes=3_000_000),
                                  transport=transport)  # fmt: skip
@@ -852,9 +877,10 @@ async def discover(engine: Engine, settings: Settings, job: Any, owner: str, sta
         found, listings = candidates_from_hits(hits, subject, blocked)
         found += await _read_listings(engine, settings, reader, collector, listings, subject,
                                       d.max_listing_pages, stats)  # fmt: skip
+        # The company's crawl named them, on pages it read (not a page of this search).
         found += [Candidate(c["name"], c["domain"], "named_by_source",
-                            [{"family": "direct", "query": None, "url": f"https://{subject.domain}/",
-                              "title": None, "how": "named_on_site"}])
+                            [{"family": "direct", "query": None, "url": None,
+                              "title": None, "how": "crawl"}])
                   for c in subject.known]  # fmt: skip
         rejected = {k for k, r in review.items() if r["status"] == "rejected"}
         # What the profile says buyers use instead, by name: substitutes to judge; and the
@@ -866,7 +892,10 @@ async def discover(engine: Engine, settings: Settings, job: Any, owner: str, sta
                 ("direct", "rival", named_alternatives(hyp["rivals"])))
             for a in names], subject, not_rivals, rejected)  # fmt: skip
         alts = await _resolve(search, alts, subject, not_rivals, rejected, len(alts))
-        cands = merge([*found, *alts], subject, not_rivals, rejected)
+        # A crawl rival known by name only, and named by nothing this search found, is
+        # mostly a list's menu word ("Careers", "11"): left out.
+        cands = [c for c in merge([*found, *alts], subject, not_rivals, rejected)
+                 if c.domain or not all(f["how"] == "crawl" for f in c.found_by)]  # fmt: skip
         cands = await _resolve(search, cands, subject, not_rivals, rejected,
                                d.max_candidates * 2)  # fmt: skip
         cands = merge(cands, subject, not_rivals, rejected)
@@ -893,33 +922,18 @@ async def discover(engine: Engine, settings: Settings, job: Any, owner: str, sta
         pages = await asyncio.gather(*(_own_pages(collector, c.domain or "",
                                                   d.pages_per_candidate, search)
                                        for c in chosen))  # fmt: skip
+        if chosen and not any(own for _, own in pages):
+            # Not one site could be read (the network is down; searches came from the
+            # cache): fail, so the last list found stays the company's.
+            raise RuntimeError(f"none of the {len(chosen)} candidates' sites could be read")
         await stage("classify")
         system = judge_system(subject)
         new_since = (datetime.now(UTC) - timedelta(days=d.emerging_days)).year
         rows = []
         for c, (site, own) in zip(chosen, pages, strict=True):
-            # Named after its domain until its home page was read, or by a word that is not
-            # its name (a list's "Demo" button on zendesk.com): its home page's name.
-            if site and c.domain and (c.name == c.domain.split(".")[0].title()
-                                      or not name_fits(c.name, c.domain)):  # fmt: skip
-                c.name = site
             if stopped():
                 return await _finish(engine, job, owner, stage, out)
-            # Once more, on less evidence, when no class came, or no cited word of what it
-            # sells (a small model leaves out a field's ids); the fuller answer is kept.
-            answers: list[dict[str, Any]] = []
-            for compact in (False, True):
-                text, refs = judge_text(c, own, compact)
-                got = await asyncio.to_thread(_cached_call, engine, settings, reader,
-                                              JUDGE_VERSION, system, JUDGE_SCHEMA, text,
-                                              refs)  # fmt: skip
-                answers.append(got or {})
-                if got and got.get("class") and profile_value("sells", got.get("sells"),
-                                                              owns(c, own)):  # fmt: skip
-                    break
-            judged = max(answers, key=lambda a: (bool(a.get("class")),
-                                                 bool(profile_value("sells", a.get("sells"),
-                                                                    owns(c, own)))))  # fmt: skip
+            judged = await judge(engine, settings, reader, system, subject, c, site, own)
             row = _row(subject, job.id, c, judged, own, d.min_score, new_since)
             if row is not None:
                 rows.append(row)
@@ -941,6 +955,36 @@ async def discover(engine: Engine, settings: Settings, job: Any, owner: str, sta
     return await _finish(engine, job, owner, stage, out)
 
 
+async def judge(engine: Engine, settings: Settings, reader: PageReader, system: str,
+                subject: Subject, c: Candidate, site: str | None,
+                own: Sequence[tuple[str, str]]) -> dict[str, Any]:  # fmt: skip
+    """The judge's answer on one candidate from its own pages (``own``; ``site``: the
+    name its home page gives it, which renames it when its name was a guess)."""
+    # Named after its domain until its home page was read, or by a word that is not its
+    # name (a list's "Demo" button on zendesk.com): its home page's name.
+    if site and c.domain and (c.name == c.domain.split(".")[0].title()
+                              or not name_fits(c.name, c.domain)):  # fmt: skip
+        c.name = site
+    mine = owns(c, own)
+
+    # Once more, on less evidence, when no class came, no cited word of what it sells (a
+    # small model leaves out a field's ids), or, for a business serving one place, no word
+    # of where its buyers are; the fuller answer is kept.
+    def full(a: dict[str, Any]) -> tuple[bool, bool, bool]:
+        return (bool(a.get("class")), bool(profile_value("sells", a.get("sells"), mine)),
+                bool(a.get("same_place") or not subject.facts.get(WHERE)))  # fmt: skip
+
+    answers: list[dict[str, Any]] = []
+    for compact in (False, True):
+        text, refs = judge_text(c, own, compact)
+        got = await asyncio.to_thread(_cached_call, engine, settings, reader, JUDGE_VERSION,
+                                      system, JUDGE_SCHEMA, text, refs)  # fmt: skip
+        answers.append(got or {})
+        if all(full(got or {})):
+            break
+    return max(answers, key=full)
+
+
 def _event(engine: Engine, job_id: int, event: str, outcome: str, family: str | None,
            detail: dict[str, Any]) -> None:  # fmt: skip
     """One search or page fetch of a discovery job, as a job event (``crawl_event``):
@@ -952,11 +996,45 @@ def _event(engine: Engine, job_id: int, event: str, outcome: str, family: str | 
         ))  # fmt: skip
 
 
-class _LoggedSearch:
-    """The search provider, each query and page copy recorded (``_event``)."""
+# Search answers kept like the model's (``LlmPageResult``, under this "model") for
+# ``search.cache_hours``: a rerun that day asks the provider only what no run asked,
+# so it costs no search credits; a later one searches afresh.
+SEARCH_CACHE = ("search", "discovery-search-1")
 
-    def __init__(self, search: Any, engine: Engine, job_id: int) -> None:
-        self._search, self._engine, self._job = search, engine, job_id
+
+def _cache_key(*parts: Any) -> str:
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+def _cache_get(engine: Engine, key: str, hours: float) -> dict[str, Any] | None:
+    if hours <= 0:
+        return None
+    r = LlmPageResult
+    with engine.connect() as conn:
+        found: dict[str, Any] | None = conn.execute(
+            select(r.result).where(
+                r.text_sha256 == key, r.model == SEARCH_CACHE[0],
+                r.prompt_version == SEARCH_CACHE[1],
+                r.created_at > datetime.now(UTC) - timedelta(hours=hours))
+        ).scalar()  # fmt: skip
+    return found
+
+
+def _cache_put(engine: Engine, key: str, value: dict[str, Any]) -> None:
+    with engine.begin() as conn:
+        conn.execute(pg_insert(LlmPageResult).values(
+            text_sha256=key, model=SEARCH_CACHE[0], prompt_version=SEARCH_CACHE[1], result=value,
+        ).on_conflict_do_update(
+            index_elements=["text_sha256", "model", "prompt_version"],
+            set_={"result": value, "created_at": func.now()}))  # fmt: skip
+
+
+class _LoggedSearch:
+    """The search provider, each query and page copy recorded (``_event``), and each
+    answer stored once (``SEARCH_CACHE``): a failure is not, so it is asked again."""
+
+    def __init__(self, search: Any, engine: Engine, job_id: int, hours: float = 0) -> None:
+        self._search, self._engine, self._job, self._hours = search, engine, job_id, hours
 
     async def search(self, query: str, n: int, include: tuple[str, ...] = (),
                      exclude: tuple[str, ...] = (), start_published: str | None = None,
@@ -964,15 +1042,23 @@ class _LoggedSearch:
         started = time.perf_counter()
         detail: dict[str, Any] = {"query": query, "include": list(include)[:3],
                                   "since": start_published}  # fmt: skip
-        try:
-            provider, results = await self._search.search(
-                query, n, include, exclude, start_published=start_published
-            )
-        except SearchError as exc:
-            detail.update(ms=_ms(started), error=str(exc)[:300])
-            await asyncio.to_thread(_event, self._engine, self._job, "discovery_search",
-                                    "failed", family, detail)  # fmt: skip
-            raise
+        key = _cache_key("search", query, n, sorted(include), sorted(exclude), start_published)
+        if (hit := await asyncio.to_thread(_cache_get, self._engine, key, self._hours)) is not None:
+            provider = hit["provider"]
+            results = [SearchResult(**r) for r in hit["results"]]
+            detail["cached"] = True
+        else:
+            try:
+                provider, results = await self._search.search(
+                    query, n, include, exclude, start_published=start_published
+                )
+            except SearchError as exc:
+                detail.update(ms=_ms(started), error=str(exc)[:300])
+                await asyncio.to_thread(_event, self._engine, self._job, "discovery_search",
+                                        "failed", family, detail)  # fmt: skip
+                raise
+            await asyncio.to_thread(_cache_put, self._engine, key, {
+                "provider": provider, "results": [asdict(r) for r in results]})  # fmt: skip
         detail.update(ms=_ms(started), provider=provider, results=len(results))
         await asyncio.to_thread(_event, self._engine, self._job, "discovery_search", "ok",
                                 family, detail)  # fmt: skip
@@ -980,8 +1066,15 @@ class _LoggedSearch:
 
     async def contents(self, url: str) -> PageContents | None:
         started = time.perf_counter()
+        key = _cache_key("contents", url)
         try:
+            if (
+                hit := await asyncio.to_thread(_cache_get, self._engine, key, self._hours)
+            ) is not None:
+                return PageContents(**hit["page"]) if hit["page"] else None
             page: PageContents | None = await self._search.contents(url)
+            await asyncio.to_thread(_cache_put, self._engine, key,
+                                    {"page": asdict(page) if page else None})  # fmt: skip
         finally:
             await asyncio.to_thread(_event, self._engine, self._job, "discovery_fetch",
                                     "search_contents", "resolve",
@@ -1126,7 +1219,7 @@ def site_name(og: Sequence[str], title: str | None, domain: str) -> str | None:
     gets customers for you." is not) and its domain's ("Get" on cobbledgoods.com is not)."""
     label = _key(domain.split(".")[0])
     for part in [*og[:1], *_TITLE_SPLIT.split(title or "")]:
-        name = _SHOP.sub("", part.strip())
+        name = _SHOP.sub("", _COPYRIGHT.sub("", part).strip())
         key = _key(name)
         if len(key) > 1 and (key.startswith(label) or label.startswith(key)) and \
                 len(name.split()) <= 4:  # fmt: skip
@@ -1134,6 +1227,7 @@ def site_name(og: Sequence[str], title: str | None, domain: str) -> str | None:
     return None
 
 
+_COPYRIGHT = re.compile(r"\s*(©|\(c\)|copyright).*$", re.I)  # "SAOLA USA © 2024"
 _SHOP = re.compile(r"\s+(official\s+)?(online\s+)?(shop|store|site|website)(\s+[A-Z]{2})?$",
                    re.I)  # fmt: skip
 
@@ -1232,10 +1326,15 @@ def _row(subject: Subject, job_id: int, c: Candidate, judged: dict[str, Any] | N
     # judge's class alone kept a Swiss bakery as a San Francisco bakery's rival.
     place = (judged.get("same_place") or {}).get("value")
     elsewhere = bool(subject.facts.get(WHERE)) and place == "no"
-    if not added and (cls not in COMPETITOR_CLASSES or s < min_score or elsewhere):
+    own = owns(c, pages)
+    # An overlap the model inferred from one page about it (a news story naming Samsung
+    # for a Chennai training institute), with nothing its own pages say it sells to check
+    # it against.
+    unchecked = c.basis == "inferred_overlap" and len(c.sources) < 2 and \
+        profile_value("sells", judged.get("sells"), own) is None  # fmt: skip
+    if not added and (cls not in COMPETITOR_CLASSES or s < min_score or elsewhere or unchecked):
         return None
     reasoning = judged.get("reasoning") or {}
-    own = owns(c, pages)
     founded = profile_value("founded", judged.get("founded"), own)
     if founded and not any(  # "© 2026 Reachable" is not when it was founded
         re.search(rf"\b(found|launch|establish|since|start|incorporat)\w*\D{{0,30}}"
@@ -1282,11 +1381,14 @@ def _store(engine: Engine, job_id: int, rows: list[dict[str, Any]]) -> None:
 class ReviewItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
     domain: str = Field(max_length=64)
-    action: Literal["approve", "reject", "add", "reclassify"]
+    action: Literal["approve", "reject", "add", "reclassify", "profiles"]
     name: str | None = Field(None, max_length=200)
     competitor_class: Literal["direct", "indirect", "substitute", "emerging"] | None = Field(
         None, alias="class"
     )
+    # action "profiles": platform -> the competitor's profile URL there.
+    profiles: dict[Literal["LinkedIn", "Instagram", "Facebook", "X", "TikTok", "YouTube"],
+                   str] | None = None
     actor: str | None = Field(None, max_length=200)
 
 
@@ -1307,12 +1409,25 @@ def review_domain(raw: str) -> str:
 
 def save_review(engine: Engine, organization_id: int, request: ReviewRequest) -> None:
     """Record the user's review: approve and reject a found competitor; add one (name
-    required) or reclassify one (class required). Raises ValueError for bad input."""
+    required) or reclassify one (class required); give its social profiles (each a
+    profile on its platform). Raises ValueError for bad input."""
     status = {"approve": "confirmed", "reject": "rejected", "add": "edited",
               "reclassify": "edited"}  # fmt: skip
     rows = []
     for i in request.items:
         domain = review_domain(i.domain)
+        if i.action == "profiles":
+            if not i.profiles:
+                raise ValueError("profiles needs at least one platform's profile URL")
+            for platform, url in i.profiles.items():
+                ext = external_id(url.strip()) if len(url) <= 500 else None
+                if ext is None or _PLATFORMS.get(ext.source_type) != platform:
+                    raise ValueError(f"{url} is not a {platform} profile")
+            rows.append({"organization_id": organization_id, "section": REVIEW_SECTION,
+                         "field": PROFILES_FIELD, "item_key": domain, "status": "edited",
+                         "value": {p: u.strip() for p, u in i.profiles.items()},
+                         "actor": i.actor})  # fmt: skip
+            continue
         if i.action == "add" and not i.name:
             raise ValueError("add needs the competitor's name")
         if i.action == "reclassify" and not i.competitor_class:

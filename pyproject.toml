@@ -23,6 +23,8 @@ dependencies = [
     "boto3>=1.34,<2",
     # Market-research models (already required by FastAPI; pinned here as a direct use).
     "pydantic>=2.7,<3",
+    # Users' social account tokens are stored encrypted (Fernet; connect.py).
+    "cryptography>=42,<51",
 ]
 
 [project.scripts]

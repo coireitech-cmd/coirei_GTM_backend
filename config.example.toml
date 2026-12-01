@@ -140,10 +140,15 @@ allow_unsandboxed = false
 # professional_profile_domains = ["linkedin.com", "github.com"]             # tier 3
 
 [search]
-# Exa web search. Leave api_key empty here and set GTM__SEARCH__API_KEY in the
-# environment; the key is never stored with crawl records. Empty = no search.
+# Web search: Tavily first, then Exa. Leave the keys empty here and set
+# GTM__SEARCH__TAVILY_API_KEY / GTM__SEARCH__API_KEY (Exa) in the environment;
+# keys are never stored with crawl records. Both empty = no search.
 api_key = ""
 endpoint = "https://api.exa.ai/search"
+tavily_api_key = ""
+tavily_endpoint = "https://api.tavily.com"
+# Hours a discovery search's answer is reused (0: never).
+cache_hours = 24.0
 timeout = 20.0
 results_per_query = 10
 
@@ -164,6 +169,86 @@ second_hop_competitors = 5
 # Competitors' own sites, once their domain is known (see README).
 max_competitor_crawls = 5
 competitor_max_pages = 30
+
+[analysis]
+# Competitor analysis of the approved competitors (POST .../competitors/analyse):
+# the first max_full (direct first, then by score) are crawled and profiled, a crawl
+# of theirs at most reuse_days old is reused; the rest are described from discovery.
+max_full = 5
+reuse_days = 14
+# Outside research per crawled competitor (size, founding year, funding).
+max_search_pages = 6
+max_reference_pages = 6
+# Marketing: searches per competitor for its social posts (search-provider copies;
+# LinkedIn, Instagram and Facebook are never fetched) and buyer searches per job
+# for share of search.
+max_social_queries = 4
+share_queries = 10
+
+[voc]
+# Voice of Customer (POST .../voice): reviews and forum posts about the company and
+# each approved competitor, from search snippets, review pages robots.txt allows,
+# official feeds and operator imports (gtm-market --import-reviews). Per party: review
+# pages read, reviews kept and tagged; under min_items tagged a party is "thin".
+max_pages = 6
+max_items_per_party = 200
+max_tagged = 120
+min_items = 10
+# Google Places reviews (local businesses). Leave empty here and set
+# GTM__VOC__PLACES_API_KEY in the environment. Empty = not read.
+places_api_key = ""
+places_endpoint = "https://places.googleapis.com/v1"
+timeout = 20.0
+# gtm-crawl --prune: reviews older than retention_days are deleted; YouTube and
+# Google ones after short_retention_days (their API terms limit caching).
+retention_days = 90
+short_retention_days = 30
+
+[youtube]
+# YouTube Data API v3 for competitors' public uploads. Leave the key empty here
+# and set GTM__YOUTUBE__API_KEY in the environment. Empty = not read.
+api_key = ""
+endpoint = "https://www.googleapis.com/youtube/v3"
+timeout = 20.0
+max_videos = 50
+
+[instagram]
+# Instagram Business Discovery (official Graph API) for competitors' professional
+# accounts: their public posts, likes and comments. Asked as YOUR Instagram
+# professional account (its id) with a Meta token that has instagram_basic. Leave
+# the token empty here and set GTM__INSTAGRAM__ACCESS_TOKEN. Empty = not read
+# (search snippets and imports still are).
+ig_user_id = ""
+access_token = ""
+endpoint = "https://graph.facebook.com"
+api_version = "v21.0"
+timeout = 20.0
+max_posts = 25
+
+[integrations]
+# Users connect their own social accounts (OAuth, read-only): Meta (Instagram
+# professional accounts, Facebook Pages), Google (YouTube), LinkedIn (company
+# pages). Their private metrics fill the "you" column; a connected Instagram
+# account also asks Business Discovery about competitors. Off until
+# encryption_key (a Fernet key: python -c "from cryptography.fernet import
+# Fernet; print(Fernet.generate_key().decode())") and public_base_url are set; a
+# provider is on once its client id and secret are too. Set every secret in the
+# environment: GTM__INTEGRATIONS__ENCRYPTION_KEY, GTM__INTEGRATIONS__META_CLIENT_SECRET,
+# GTM__INTEGRATIONS__GOOGLE_CLIENT_SECRET, GTM__INTEGRATIONS__LINKEDIN_CLIENT_SECRET.
+# Register <public_base_url>/v1/integrations/<meta|google|linkedin>/callback as
+# each app's redirect URI.
+encryption_key = ""
+public_base_url = ""
+frontend_return_url = ""
+meta_client_id = ""
+meta_client_secret = ""
+google_client_id = ""
+google_client_secret = ""
+linkedin_client_id = ""
+linkedin_client_secret = ""
+graph_version = "v21.0"
+linkedin_version = "202411"
+timeout = 20.0
 
 [assessment]
 # Field-assessment thresholds (method fa-v2). Other values are recorded in

@@ -31,6 +31,7 @@ import logging
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from urllib.parse import SplitResult, parse_qsl, urlsplit
 
@@ -83,6 +84,8 @@ class FrontierEntry:
     anchor_text: str | None = None
     # How ``score`` was computed (priority.Prioritizer.signals), stored with the URL.
     signals: dict[str, float] | None = field(default=None, compare=False, hash=False)
+    # The sitemap's <lastmod> (sitemap entries only), stored with the URL.
+    lastmod: datetime | None = field(default=None, compare=False, hash=False)
 
 
 class Frontier:

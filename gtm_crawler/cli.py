@@ -43,6 +43,8 @@ from .profile import build_profile
 from .rawstore import make_rawstore
 from .replay import ReplayError, replay_crawl, replay_many
 from .urls import InvalidUrl
+from .voc import prune_tags
+from .voice import prune_items
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -64,7 +66,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     target.add_argument(
         "--prune", action="store_true",
-        help="delete raw documents past rawstore.retention_days that no evidence cites",
+        help="delete raw documents past rawstore.retention_days that no evidence cites, and "
+             "customer reviews past voc.retention_days",
     )  # fmt: skip
     target.add_argument(
         "--verify", action="store_true",
@@ -118,7 +121,9 @@ def prune(engine: Engine, settings: Settings) -> dict[str, Any]:
     """Retention policy (approved 2026-09-29): keep what evidence cites and robots
     snapshots forever; delete other raw documents older than retention_days. What
     stored market reports cite counts as evidence too, and so do stored ad captures
-    and their screenshots."""
+    and their screenshots. Customer reviews (voice_item) go after voc.retention_days
+    (YouTube and Google ones after voc.short_retention_days), and the cached tags quoting
+    them after voc.short_retention_days."""
     store = make_rawstore(settings.rawstore)
     keep = EvidenceStore(engine, store, settings.sources).evidence_raw_digests()
     keep |= MarketStore(engine).cited_digests()
@@ -126,8 +131,11 @@ def prune(engine: Engine, settings: Settings) -> dict[str, Any]:
     days = settings.rawstore.retention_days
     removed = store.prune(keep, days)
     CrawlStore(engine).mark_pruned(removed)
+    voice = prune_items(engine, settings.voc.retention_days, settings.voc.short_retention_days)
+    tags = prune_tags(engine, settings.voc.short_retention_days)
     return {"status": "completed", "removed": len(removed), "kept": len(keep),
-            "older_than_days": days}  # fmt: skip
+            "older_than_days": days, "voice_removed": voice,
+            "voice_tags_removed": tags}  # fmt: skip
 
 
 def _reextract(engine: Engine, settings: Settings, crawl_id: int) -> dict[str, Any]:

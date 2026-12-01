@@ -10,9 +10,9 @@ retries transient failures itself (network errors, 429, 5xx; jittered
 backoff, honouring Retry-After up to ``max_retry_after``). ``FailoverSearch``
 puts the configured providers behind one interface: it asks them in order,
 skips a provider whose circuit is open (``breaker.CircuitBreaker``) and falls
-over to the next when one fails. Only Exa is implemented today; another
-provider plugs in by implementing ``SearchProvider`` and being listed in
-``make_search``.
+over to the next when one fails. Tavily (free monthly credits) is asked
+first, then Exa; another provider plugs in by implementing ``SearchProvider``
+and being listed in ``make_search``.
 """
 
 from __future__ import annotations
@@ -53,6 +53,8 @@ class SearchResult:
     published: str | None
     # 0-based rank in the provider's list, after normalization.
     position: int = 0
+    # The provider's excerpt of the page, when its answer has one (Tavily's "content").
+    snippet: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,16 +100,18 @@ class SearchProvider(Protocol):
     async def aclose(self) -> None: ...
 
 
-def normalize_results(raw: Iterable[tuple[str, str | None, str | None]]) -> list[SearchResult]:
-    """http(s) URLs only, each once, positions renumbered in the provider's order."""
+def normalize_results(raw: Iterable[tuple[Any, ...]]) -> list[SearchResult]:
+    """http(s) URLs only, each once, positions renumbered in the provider's order. Each
+    item is (url, title, published) and optionally the provider's snippet."""
     out: list[SearchResult] = []
     seen: set[str] = set()
-    for url, title, published in raw:
+    for url, title, published, *rest in raw:
         url = url.strip()
         if not url.lower().startswith(("http://", "https://")) or url in seen:
             continue
         seen.add(url)
-        out.append(SearchResult(url, title, published, len(out)))
+        snippet = rest[0] if rest and isinstance(rest[0], str) else None
+        out.append(SearchResult(url, title, published, len(out), snippet))
     return out
 
 
@@ -193,12 +197,14 @@ def second_hop_queries(subject: str, rivals: Iterable[str]) -> list[tuple[str, s
     ])  # fmt: skip
 
 
-class ExaSearch:
-    name = "exa"
+class _JsonApi:
+    """A provider's JSON-over-HTTP API: its key in a header, transient failures
+    retried (``_post``)."""
 
     def __init__(
         self,
         settings: SearchSettings,
+        auth: dict[str, str],
         transport: httpx.AsyncBaseTransport | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
@@ -208,51 +214,11 @@ class ExaSearch:
             transport=transport,
             trust_env=False,
             timeout=settings.timeout,
-            headers={
-                "x-api-key": settings.api_key,
-                "User-Agent": f"gtm-crawler/{__version__}",
-            },
+            headers={**auth, "User-Agent": f"gtm-crawler/{__version__}"},
         )
 
     async def aclose(self) -> None:
         await self._client.aclose()
-
-    async def search(
-        self,
-        query: str,
-        num_results: int,
-        include_domains: tuple[str, ...] = (),
-        exclude_domains: tuple[str, ...] = (),
-        start_published: str | None = None,
-    ) -> list[SearchResult]:
-        body: dict[str, object] = {"query": query, "numResults": num_results}
-        if start_published:  # an ISO date: only pages published after it
-            body["startPublishedDate"] = start_published
-        if include_domains:
-            body["includeDomains"] = list(include_domains)
-        elif exclude_domains:  # an include list already limits the domains
-            body["excludeDomains"] = list(exclude_domains)
-        results = (await self._post(self.settings.endpoint, body)).get("results", [])
-        out = normalize_results(
-            (r["url"], r.get("title"), r.get("publishedDate"))
-            for r in results
-            if isinstance(r, dict) and isinstance(r.get("url"), str)
-        )
-        log.info("search.completed", extra={"provider": self.name, "query": query,
-                                            "results": len(out)})  # fmt: skip
-        return out
-
-    async def contents(self, url: str) -> PageContents | None:
-        """The provider's text of ``url`` (a page we may not fetch ourselves,
-        e.g. a LinkedIn company page), or None if it has none."""
-        endpoint = urlunsplit(urlsplit(self.settings.endpoint)._replace(path="/contents"))
-        data = await self._post(endpoint, {"urls": [url], "text": True})
-        for r in data.get("results", []):
-            if isinstance(r, dict) and isinstance(r.get("text"), str) and r["text"].strip():
-                title = r.get("title")
-                return PageContents(r.get("url") or url, title if isinstance(title, str) else None,
-                                    r["text"])  # fmt: skip
-        return None
 
     async def _post(self, endpoint: str, body: dict[str, object]) -> dict[str, Any]:
         s = self.settings
@@ -285,6 +251,108 @@ class ExaSearch:
     def _backoff(self, attempt: int) -> float:
         base = self.settings.retry_backoff_seconds * 2.0**attempt
         return base * random.uniform(0.5, 1.0)  # noqa: S311 - jitter, not security
+
+
+class ExaSearch(_JsonApi):
+    name = "exa"
+
+    def __init__(
+        self,
+        settings: SearchSettings,
+        transport: httpx.AsyncBaseTransport | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        super().__init__(settings, {"x-api-key": settings.api_key}, transport, sleep)
+
+    async def search(
+        self,
+        query: str,
+        num_results: int,
+        include_domains: tuple[str, ...] = (),
+        exclude_domains: tuple[str, ...] = (),
+        start_published: str | None = None,
+    ) -> list[SearchResult]:
+        body: dict[str, object] = {"query": query, "numResults": num_results}
+        if start_published:  # an ISO date: only pages published after it
+            body["startPublishedDate"] = start_published
+        if include_domains:
+            body["includeDomains"] = list(include_domains)
+        elif exclude_domains:  # an include list already limits the domains
+            body["excludeDomains"] = list(exclude_domains)
+        results = (await self._post(self.settings.endpoint, body)).get("results", [])
+        out = normalize_results(
+            (r["url"], r.get("title"), r.get("publishedDate"), r.get("text"))
+            for r in results
+            if isinstance(r, dict) and isinstance(r.get("url"), str)
+        )
+        log.info("search.completed", extra={"provider": self.name, "query": query,
+                                            "results": len(out)})  # fmt: skip
+        return out
+
+    async def contents(self, url: str) -> PageContents | None:
+        """The provider's text of ``url`` (a page we may not fetch ourselves,
+        e.g. a LinkedIn company page), or None if it has none."""
+        endpoint = urlunsplit(urlsplit(self.settings.endpoint)._replace(path="/contents"))
+        data = await self._post(endpoint, {"urls": [url], "text": True})
+        for r in data.get("results", []):
+            if isinstance(r, dict) and isinstance(r.get("text"), str) and r["text"].strip():
+                title = r.get("title")
+                return PageContents(r.get("url") or url, title if isinstance(title, str) else None,
+                                    r["text"])  # fmt: skip
+        return None
+
+
+class TavilySearch(_JsonApi):
+    """Tavily's search (a basic search is one credit; the free plan has 1,000 a
+    month) and extract (its copy of a page)."""
+
+    name = "tavily"
+
+    def __init__(
+        self,
+        settings: SearchSettings,
+        transport: httpx.AsyncBaseTransport | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        auth = {"Authorization": f"Bearer {settings.tavily_api_key}"}
+        super().__init__(settings, auth, transport, sleep)
+
+    async def search(
+        self,
+        query: str,
+        num_results: int,
+        include_domains: tuple[str, ...] = (),
+        exclude_domains: tuple[str, ...] = (),
+        start_published: str | None = None,
+    ) -> list[SearchResult]:
+        # Tavily refuses a query over 400 characters, and more than 20 results.
+        body: dict[str, object] = {"query": query[:400], "max_results": min(num_results, 20),
+                                   "search_depth": "basic"}  # fmt: skip
+        if start_published:  # an ISO date (or datetime): only pages published after it
+            body["start_date"] = start_published[:10]
+        if include_domains:
+            body["include_domains"] = list(include_domains)
+        elif exclude_domains:
+            body["exclude_domains"] = list(exclude_domains)
+        data = await self._post(f"{self.settings.tavily_endpoint}/search", body)
+        out = normalize_results(
+            (r["url"], r.get("title"), r.get("published_date"), r.get("content"))
+            for r in data.get("results", [])
+            if isinstance(r, dict) and isinstance(r.get("url"), str)
+        )
+        log.info("search.completed", extra={"provider": self.name, "query": query,
+                                            "results": len(out)})  # fmt: skip
+        return out
+
+    async def contents(self, url: str) -> PageContents | None:
+        """Tavily's text of ``url``, or None if it could not extract it."""
+        data = await self._post(f"{self.settings.tavily_endpoint}/extract",
+                                {"urls": [url], "extract_depth": "basic"})  # fmt: skip
+        for r in data.get("results", []):
+            text = r.get("raw_content") if isinstance(r, dict) else None
+            if isinstance(text, str) and text.strip():
+                return PageContents(r.get("url") or url, None, text)
+        return None
 
 
 class FailoverSearch:
@@ -363,6 +431,8 @@ def make_search(
 ) -> FailoverSearch | None:
     """Search over the providers with credentials; None if there are none."""
     providers: list[SearchProvider] = []
+    if settings.tavily_api_key:
+        providers.append(TavilySearch(settings, transport, sleep))
     if settings.api_key:
         providers.append(ExaSearch(settings, transport, sleep))
     if not providers:

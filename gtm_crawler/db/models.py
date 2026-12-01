@@ -28,6 +28,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     MetaData,
     Numeric,
     SmallInteger,
@@ -53,7 +54,9 @@ CRAWL_STATUSES = ("running", "paused", "completed", "partial", "failed")
 JOB_STATUSES = tuple(s.value for s in JobState)
 # A crawl fetches; a refresh re-reads stored evidence (new documents, new prompts); a
 # discovery searches for the company's competitors (discovery.py).
-JOB_KINDS = ("crawl", "refresh", "discovery")
+JOB_KINDS = ("crawl", "refresh", "discovery", "analysis", "voc", "strategy")
+VOICE_ORIGINS = ("search", "fetch", "feed", "import")
+PACK_TIERS = ("full", "light")
 COMPETITOR_CLASSES = ("direct", "indirect", "substitute", "emerging")
 COMPETITOR_BASES = ("named_by_source", "inferred_overlap", "user_added")
 ACTIVE_JOB_STATUSES = tuple(s.value for s in JobState if s not in FINAL_JOB_STATES)
@@ -435,6 +438,8 @@ class CrawlUrl(Base):
     skip_reason: Mapped[str | None] = mapped_column(Text)
     discovered_via: Mapped[str] = mapped_column(Text)
     anchor_text: Mapped[str | None] = mapped_column(Text)
+    # The sitemap's <lastmod> for it (sitemap-discovered URLs only).
+    lastmod: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Single pages fetched off-site (external phase); never claimed by the site loop.
     is_external: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     lease_owner: Mapped[str | None] = mapped_column(Text)
@@ -975,6 +980,120 @@ class CompetitorCandidate(Base):
     # The hypotheses, queries and pages that found it.
     found_by: Mapped[list[Any]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = _created_at()
+
+
+class CompetitorPack(Base):
+    """One approved competitor as one analysis job read it (``analysis.py``): its
+    business, pricing, positioning, funnel, content and reputation, each fact citing
+    the pages it rests on or saying why it is unavailable. ``full``: its site was
+    crawled; ``light``: described from discovery only."""
+
+    __tablename__ = "competitor_pack"
+    __table_args__ = (
+        CheckConstraint(_in("class", COMPETITOR_CLASSES), name="class"),
+        CheckConstraint(_in("tier", PACK_TIERS), name="tier"),
+        UniqueConstraint("job_id", "domain"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("crawl_job.id"))
+    # The company the analysis is for, and the competitor's own (once crawled).
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organization.id"), index=True)
+    rival_organization_id: Mapped[int | None] = mapped_column(ForeignKey("organization.id"))
+    domain: Mapped[str] = mapped_column(Text)
+    name: Mapped[str] = mapped_column(Text)
+    class_: Mapped[str] = mapped_column("class", Text)
+    tier: Mapped[str] = mapped_column(Text)
+    pack: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = _created_at()
+
+
+class SocialCapture(Base):
+    """A competitor's social posts and profiles as an operator imported them
+    (``gtm-market --import-posts``, social.py): captured by hand or exported from a
+    licensed listening tool, with whatever public metrics it gave. One row per
+    competitor per import file (``import_id``: the file's hash)."""
+
+    __tablename__ = "social_capture"
+    __table_args__ = (UniqueConstraint("domain", "import_id"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    domain: Mapped[str] = mapped_column(Text, index=True)
+    import_id: Mapped[str] = mapped_column(Text)
+    operator: Mapped[str] = mapped_column(Text)
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    profiles: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    posts: Mapped[list[Any]] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = _created_at()
+
+
+SOCIAL_PROVIDERS = ("meta", "google", "linkedin")
+SOCIAL_ACCOUNT_KINDS = ("instagram", "facebook_page", "youtube", "linkedin_page")
+CONNECTION_STATUSES = ("connected", "expired", "revoked")
+
+
+class SocialConnection(Base):
+    """A social account a company connected (OAuth; connect.py): its provider, the
+    account, the scopes granted and its tokens, encrypted (``integrations.encryption_key``).
+    ``expired``: the token could not be refreshed; the user reconnects."""
+
+    __tablename__ = "social_connection"
+    __table_args__ = (
+        CheckConstraint(_in("provider", SOCIAL_PROVIDERS), name="provider"),
+        CheckConstraint(_in("account_kind", SOCIAL_ACCOUNT_KINDS), name="account_kind"),
+        CheckConstraint(_in("status", CONNECTION_STATUSES), name="status"),
+        UniqueConstraint("organization_id", "account_kind", "account_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organization.id"), index=True)
+    provider: Mapped[str] = mapped_column(Text)
+    account_kind: Mapped[str] = mapped_column(Text)
+    account_id: Mapped[str] = mapped_column(Text)
+    account_name: Mapped[str] = mapped_column(Text)
+    scopes: Mapped[list[str]] = mapped_column(ARRAY(Text))
+    token_enc: Mapped[bytes] = mapped_column(LargeBinary)
+    refresh_enc: Mapped[bytes | None] = mapped_column(LargeBinary)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = _created_at()
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True),
+                                                 server_default=func.now())  # fmt: skip
+
+
+class VoiceItem(Base):
+    """One customer's words about a company (voice.py): a review or forum post, from a
+    search snippet (``snippet``: may be cut short), a page robots.txt let us read, an
+    official feed or an operator import. Kept per company domain, shared by every
+    company that has it as a competitor, except an import: ``organization_id`` is the
+    company it was imported for, the only one that sees it (until the same words are
+    found in public). Stored once per text (``text_hash``). Who wrote it is never
+    stored."""
+
+    __tablename__ = "voice_item"
+    __table_args__ = (
+        CheckConstraint(_in("origin", VOICE_ORIGINS), name="origin"),
+        UniqueConstraint("party_domain", "text_hash"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    party_domain: Mapped[str] = mapped_column(Text, index=True)
+    source: Mapped[str] = mapped_column(Text)
+    origin: Mapped[str] = mapped_column(Text)
+    url: Mapped[str | None] = mapped_column(Text)
+    posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    rating: Mapped[float | None] = mapped_column(Float)
+    scale: Mapped[float | None] = mapped_column(Float)
+    # Before ``text``: the column of that name hides sqlalchemy's text() below it.
+    snippet: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    text: Mapped[str] = mapped_column(Text)
+    text_hash: Mapped[str] = mapped_column(Text)
+    import_id: Mapped[str | None] = mapped_column(Text)
+    operator: Mapped[str | None] = mapped_column(Text)
+    organization_id: Mapped[int | None] = mapped_column(ForeignKey("organization.id"),
+                                                        index=True)  # fmt: skip
+    retrieved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True),
+                                                   server_default=func.now())  # fmt: skip
 
 
 class LlmPageResult(Base):

@@ -20,6 +20,7 @@ from gtm_crawler.search import (
     PageContents,
     SearchError,
     SearchResult,
+    TavilySearch,
     competitor_queries,
     make_search,
     normalize_results,
@@ -249,6 +250,49 @@ def test_all_providers_failing_names_each() -> None:
 def test_no_key_means_no_search() -> None:
     assert make_search(SearchSettings()) is None
     assert make_search(SearchSettings(api_key=Secret(KEY))) is not None
+    # Tavily (free monthly credits) first, Exa after it.
+    both = make_search(SearchSettings(api_key=Secret(KEY), tavily_api_key=Secret("tvly-k")))
+    assert both is not None and [p.name for p in both.providers] == ["tavily", "exa"]
+
+
+def test_tavily_search_and_extract() -> None:
+    sent: list[tuple[str, dict[str, Any], str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append((request.url.path, body, request.headers["authorization"]))
+        if request.url.path == "/extract":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [{"url": body["urls"][0], "raw_content": "Acme sells CRM."}],
+                    "failed_results": [],
+                },
+            )
+        return httpx.Response(200, json={"results": [
+            {"url": "https://a.com/", "title": "A", "content": "...", "score": 0.9},
+            {"url": "javascript:x", "title": "bad"}]})  # fmt: skip
+
+    settings = SearchSettings(tavily_api_key=Secret("tvly-k"))
+    provider = TavilySearch(settings, httpx.MockTransport(handler))
+
+    async def go() -> tuple[list[SearchResult], PageContents | None]:
+        try:
+            found = await provider.search("q" * 500, 50, exclude_domains=("acme.example",),
+                                          start_published="2026-08-01T00:00:00")  # fmt: skip
+            await provider.search("q", 5, include_domains=("g2.com",), exclude_domains=("x",))
+            return found, await provider.contents("https://acme.example/")
+        finally:
+            await provider.aclose()
+
+    found, page = asyncio.run(go())
+    assert found == [SearchResult("https://a.com/", "A", None, 0, "...")]  # its snippet kept
+    assert page == PageContents("https://acme.example/", None, "Acme sells CRM.")
+    (path, first, auth), (_, second, _), (extract, _, _) = sent
+    assert path == "/search" and extract == "/extract" and auth == "Bearer tvly-k"
+    assert len(first["query"]) == 400 and first["max_results"] == 20
+    assert first["start_date"] == "2026-08-01" and first["exclude_domains"] == ["acme.example"]
+    assert second["include_domains"] == ["g2.com"] and "exclude_domains" not in second
 
 
 @pytest.mark.db

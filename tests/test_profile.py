@@ -266,6 +266,25 @@ def test_salary_figures_are_labelled_and_never_a_price() -> None:
     assert s["invalid"] == 3
 
 
+def test_a_pipeline_figure_is_never_a_price() -> None:
+    # A customer quote on a pricing page: "$4.9M in pipeline" is not a $4.9 plan.
+    pages = [
+        (
+            "pricing",
+            f"{SITE}/pricing",
+            "This has given us over $4.9M in pipeline alone. Pro costs $49 per user a month.",
+        )
+    ]
+    text, refs = profile.evidence_lines({"company": {"fields": {}}, "products": [],
+                                         "competitors": []}, 3000, pages)  # fmt: skip
+    s = stats()
+    out = profile.clean(profile.SCHEMA, {"business_model": {
+        "price_range": leaf("$4.9", "e1"),
+        "pricing_summary": leaf("Pro at $49 per user a month", "e1")}}, refs, s)  # fmt: skip
+    assert set(out["business_model"]) == {"pricing_summary"}
+    assert s["number_not_in_evidence"] + s["invalid"] == 1
+
+
 def test_value_proposition_reads_page_prose_and_drops_filler() -> None:
     # Menus, a demo widget's cells and a repeated line are not the page's copy.
     page = "\n".join(["Home", "Pricing", "clay", "http://clay.run/", "44%",

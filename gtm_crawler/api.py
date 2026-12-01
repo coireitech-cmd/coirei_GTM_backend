@@ -43,6 +43,7 @@ import hmac
 import sys
 import time
 from collections import Counter
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -56,8 +57,10 @@ from sqlalchemy import Engine, select, text
 from starlette.concurrency import run_in_threadpool
 
 from . import __version__
+from .analysis import analysis_view, approved_count, rival_view
 from .business_profile import build_business_profile
 from .config import ConfigError, Settings, load_settings, secret_values
+from .connect import add_integration_routes
 from .cost import company_costs
 from .db import make_engine
 from .db.evidence import EvidenceStore
@@ -74,12 +77,17 @@ from .log import configure_logging
 from .market.api import add_market_routes
 from .metrics import instrument_engine
 from .onboarding import VerificationRequest, onboarding_view, save_verification, verification
+from .own_social import own_social
 from .profile import stored_profile
+from .progress import progress
 from .quality import quality_report
 from .questions import AnswerRequest, questions_view, save_answers
 from .rawstore import make_rawstore
+from .social import social
+from .strategy import strategy_view
 from .tracing import continue_trace, span, traceparent
 from .urls import InvalidUrl, normalize_url, registrable_domain, url_host
+from .voc import voice_view
 
 # On every response. JSON never renders, but should a browser be pointed at
 # the API, crawled text must not run or be framed (stored XSS, section 28).
@@ -486,6 +494,185 @@ def create_app(settings: Settings, engine: Engine) -> FastAPI:
         company(company_id)
         return view(refresh(company_id, "discovery").id)
 
+    @app.post(
+        "/v1/companies/{company_id}/competitors/analyse",
+        dependencies=guarded,
+        tags=["Competitors"],
+        summary="Analyse the company's approved competitors",
+        status_code=status.HTTP_202_ACCEPTED,
+        responses={**NO_COMPANY, 409: {"description": "No competitor approved yet."}},
+    )
+    def post_analyse(company_id: int) -> dict[str, Any]:
+        """Queue a job that reads each approved competitor (`approve`d or `add`ed in
+        `PUT .../competitors`) into one pack: its business, pricing and positioning,
+        each fact citing its own pages or saying why it is unavailable. The first
+        `analysis.max_full` (direct first, then by score) have their sites crawled and
+        profiled; the rest are described from what discovery read. If the company
+        already has an unfinished job, that job is returned. Follow it with
+        `GET /v1/crawls/{crawl_id}` (`kind`: `analysis`, `stage`)."""
+        company(company_id)
+        if approved_count(engine, company_id) == 0:
+            raise HTTPException(status.HTTP_409_CONFLICT,
+                                "approve at least one competitor first")  # fmt: skip
+        return view(refresh(company_id, "analysis").id)
+
+    @app.get(
+        "/v1/companies/{company_id}/competitors/analysis",
+        dependencies=guarded,
+        tags=["Competitors"],
+        summary="The competitor analysis: grid, comparison tables, positioning themes",
+        responses=NO_COMPANY,
+    )
+    def get_analysis(company_id: int) -> Any:
+        """The latest completed analysis. `grid`: one column for the company (`you`) and
+        one per competitor, a short cell per row (identity, offering, customers, pricing,
+        positioning, funnel, reputation, content, overlap), null where nothing is known.
+        `pricing_table` / `messaging_table` / `funnel_table`: the same columns, a cell per
+        row (`value`, `status`, `note`, `sources`): products, plans, price, trial, offers,
+        terms; tagline, value proposition, pains, differentiators, CTAs, trust signals;
+        home page sections, page kinds, forms, demo, trial, journey, mobile, speed.
+        `positioning_map`: each crawled competitor's positioning label and open angles.
+        `themes`: positioning themes and who claims each (`kind` `shared`: an overlap;
+        `yours_only`: your differentiator; `rival_only`: that competitor's), with
+        `overlaps`, `your_differentiators`, `rival_differentiators` and per-party
+        `consistency` (ads vs site; social not collected). `rivals`: each competitor
+        (`tier` `full`: its site was read; `light`: described from discovery). Every
+        value cites its pages; `status` `inferred` marks an inference (open angles),
+        `unavailable` says why something is not known. `job` is the latest analysis job,
+        perhaps still running."""
+        company(company_id)
+        return jsonable_encoder(analysis_view(engine, company_id))
+
+    @app.get(
+        "/v1/companies/{company_id}/competitors/analysis/{domain}",
+        dependencies=guarded,
+        tags=["Competitors"],
+        summary="One competitor's full pack",
+        responses={404: {"description": "No such company, or no such competitor analysed."}},
+    )
+    def get_rival(company_id: int, domain: str) -> Any:
+        """One competitor of the latest completed analysis: its whole `pack` (business,
+        product, pricing, positioning, funnel, trust, content, channels, reputation, ads;
+        each fact with `value`, `citations`, `status` and `note`)."""
+        company(company_id)
+        found = rival_view(engine, company_id, domain.strip().lower())
+        if found is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"{domain} was not analysed")
+        return jsonable_encoder(found)
+
+    @app.post(
+        "/v1/companies/{company_id}/voice",
+        dependencies=guarded,
+        tags=["Competitors"],
+        summary="Read what the company's and its competitors' customers say",
+        status_code=status.HTTP_202_ACCEPTED,
+        responses={**NO_COMPANY, 409: {"description": "No competitor approved yet."}},
+    )
+    def post_voice(company_id: int) -> dict[str, Any]:
+        """Queue a job that collects what customers say about the company and each
+        approved competitor (review-site snippets and pages robots.txt allows, the App
+        Store feed, YouTube comments, Google reviews of a local business, and reviews
+        imported with `gtm-market --import-reviews`) and reads each into pains and
+        praise. If the company already has an unfinished job, that job is returned.
+        Follow it with `GET /v1/crawls/{crawl_id}` (`kind`: `voc`, `stage`), then
+        `GET /v1/companies/{company_id}/voice`."""
+        company(company_id)
+        if approved_count(engine, company_id) == 0:
+            raise HTTPException(status.HTTP_409_CONFLICT,
+                                "approve at least one competitor first")  # fmt: skip
+        return view(refresh(company_id, "voc").id)
+
+    @app.get(
+        "/v1/companies/{company_id}/voice",
+        dependencies=guarded,
+        tags=["Competitors"],
+        summary="Voice of customer: pains and praise, openings and risks",
+        responses=NO_COMPANY,
+    )
+    def get_voice(company_id: int) -> Any:
+        """The latest completed voice-of-customer job. `parties`: the company (`you`)
+        and each approved competitor by domain: reviews read, opinions, sources, dates,
+        `thin` (too few opinions to weigh), `notes` (why a source gave nothing) and
+        `aspects` (per aspect the pains and praise, their shares and the latest quotes,
+        each citing its page; `unavailable` says why; the keys come in no particular
+        order: rank them by `pain` + `praise`). `voice_table`: aspects by party,
+        the company first. `openings`: what rivals' customers complain of and yours do
+        not; `risks`: your customers' complaints a rival is praised for. `names`: each
+        party's name. `job` is the latest voc job, perhaps still running."""
+        company(company_id)
+        return jsonable_encoder(voice_view(engine, company_id))
+
+    @app.post(
+        "/v1/companies/{company_id}/strategy",
+        dependencies=guarded,
+        tags=["Onboarding"],
+        summary="Write the company's GTM strategy again",
+        status_code=status.HTTP_202_ACCEPTED,
+        responses={**NO_COMPANY, 409: {"description": "No completed competitor analysis."}},
+    )
+    def post_strategy(company_id: int) -> dict[str, Any]:
+        """Queue a job that writes the company's GTM strategy from its profile, the
+        latest competitor analysis and voice of customer, fetching nothing. A completed
+        analysis queues the voice of customer and then the strategy on its own: this
+        writes it again. If the company already has an unfinished job, that job is
+        returned. Follow it with `GET /v1/crawls/{crawl_id}` (`kind`: `strategy`,
+        `stage`), then `GET /v1/companies/{company_id}/strategy`."""
+        company(company_id)
+        if analysis_view(engine, company_id)["analysed_by_job"] is None:
+            raise HTTPException(status.HTTP_409_CONFLICT, "run the competitor analysis first")
+        return view(refresh(company_id, "strategy").id)
+
+    @app.get(
+        "/v1/companies/{company_id}/strategy",
+        dependencies=guarded,
+        tags=["Onboarding"],
+        summary="The GTM strategy: positioning, ICP, channels and the plan",
+        responses=NO_COMPANY,
+    )
+    def get_strategy(company_id: int) -> Any:
+        """The latest completed strategy job. `facts`: the numbered facts it rests on
+        (`f1`, `f2`, ...), each with its `text`, `party`, `citations`, `status` and
+        `confirmed`. `parts`: `positioning`, `icp`, `channels` and `plan`, each with its
+        lists (in rank order, the strongest first) of items citing the ids of the facts
+        they rest on; every item is a recommendation, `status inferred`. A part with
+        too little to go on is `unavailable`, its `note` saying why; `dropped` counts the
+        suggestions no fact backed. `unconfirmed`: the profile fields the user has not
+        verified; `assumed`: the customer type taken. `inputs`: the analysis and voc jobs
+        read (`voice_note` when there was no voice of customer, or it is older than the
+        analysis). A buyer pain's `whose`: the parties whose customers said it. `plan`
+        holds `offer` (items as above) and `plays`, up to three motions to start this
+        week, the strongest first: each with its `rank` (1, 2, 3), `segment` and `pain`
+        (labels of kept icp items, else of the profile's own customer fields with the
+        plan's `note` saying so; `pain` and `whose` null without customer voice),
+        `message`, `channel`, `kpi`, `measure` (and `baseline` only when a cited fact
+        states one; never a goal), `first_step` (this week), `days_30`, `days_60` and
+        `days_90` (each null when no fact backed it), `draft` (ready-to-send copy for the
+        channel: `format` `email` with `subject` and `body`, `post` or `message` with
+        `body`, `landing` with `headline` and `subhead`; an email or message may hold
+        `{first_name}` and `{company}`, the reader's; no rival named, no review shares;
+        null with `note` saying so when no draft was backed),
+        `facts` and `status inferred`. A plan with no play kept says why in its `note`.
+        `job` is the latest strategy job, perhaps still running."""
+        company(company_id)
+        return jsonable_encoder(strategy_view(engine, company_id))
+
+    @app.get(
+        "/v1/companies/{company_id}/progress",
+        dependencies=guarded,
+        tags=["Onboarding"],
+        summary="Where the company is on the way from its URL to its GTM strategy",
+        responses=NO_COMPANY,
+    )
+    def get_progress(company_id: int) -> Any:
+        """The steps `crawl`, `confirm_profile`, `discovery`, `approve_competitors`,
+        `analysis`, `voc` and `strategy`, each `done`, `running`, `waiting_user` (the
+        user's turn: confirm, approve, or resume a paused job), `failed` or
+        `not_started` (also when its job is older than the step before it), with its
+        `job_id`. `next_action` says what to do next; null when the strategy is done.
+        After the analysis, the voice of customer and the strategy run on their own."""
+        company(company_id)
+        return progress(engine, company_id)
+
     @app.get(
         "/v1/companies/{company_id}/competitors",
         dependencies=guarded,
@@ -799,8 +986,10 @@ def create_app(settings: Settings, engine: Engine) -> FastAPI:
         dependencies=guarded,
         tags=["Onboarding"],
         summary="Record the user's answers",
-        responses={**NO_COMPANY, 422: {"description": "Unknown question, or a value that is "
-                                                      "not of its type."}},
+        responses={
+            **NO_COMPANY,
+            422: {"description": "Unknown question, or a value that is not of its type."},
+        },
     )
     def put_answers(company_id: int, body: AnswerRequest) -> dict[str, Any]:
         """Answers: `status` `answered` (with a `value` of the question's type: money
@@ -817,12 +1006,30 @@ def create_app(settings: Settings, engine: Engine) -> FastAPI:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
 
     add_market_routes(app, settings, engine, guarded)
+    add_integration_routes(app, settings.integrations, engine, guarded, company)
+
+    @app.get("/v1/companies/{company_id}/social", dependencies=guarded,
+             tags=["Integrations"], summary="Read the company's connected social accounts",
+             responses=NO_COMPANY)  # fmt: skip
+    async def get_social(company_id: int) -> Any:
+        """Read now, from the accounts the company connected: `accounts`, `activity`,
+        `engagement`, `top_posts` (public metrics, as a competitor's are read),
+        `private` (reach, saves, shares, impressions, watch time, audience: only the
+        company sees them), `posts` (each post of the last 90 days) and `notes`
+        (accounts that could not be read, e.g. "reconnect the account"). Kinds of post
+        are read by the competitor analysis, not here."""
+        await run_in_threadpool(company, company_id)
+        now = datetime.now(UTC)
+        mine = await own_social(engine, settings, company_id, now)
+        return jsonable_encoder({**social(mine["items"], {}, mine["accounts"], now),
+                                 "private": mine["private"], "posts": mine["items"],
+                                 "notes": mine["notes"]})  # fmt: skip
     if settings.api.cors_origins:
         # Added last, so it wraps the rest: preflights are answered before auth.
         app.add_middleware(
             CORSMiddleware,
             allow_origins=list(settings.api.cors_origins),
-            allow_methods=["GET", "POST", "PUT"],
+            allow_methods=["GET", "POST", "PUT", "DELETE"],
             allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
         )
     return app

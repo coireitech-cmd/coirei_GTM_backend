@@ -146,6 +146,7 @@ def test_site_name() -> None:
         "Cobbled Goods"  # fmt: skip
     assert discovery.site_name(["Giesswein Shop DE"], None, "giesswein.com") == "Giesswein"
     assert discovery.site_name(["VEJA"], None, "veja-store.com") == "VEJA"
+    assert discovery.site_name(["SAOLA USA © 2024"], None, "saola.com") == "SAOLA USA"
 
 
 def hit(url: str, title: str | None = None, family: str = "direct") -> Hit:
@@ -207,6 +208,9 @@ def test_a_listing_names_its_companies_with_the_domain_it_links_to() -> None:
     got = listing_candidates(answer, hit("https://globex.io/competitors/acme"), page, [],
                              subject())  # fmt: skip
     assert [c.name for c in got] == ["Initech"]
+    # A publisher's news post that names itself only in passing: not it as an option.
+    got = listing_candidates(answer, hit("https://initech.co/news/meet-x"), page, [], subject())
+    assert [c.name for c in got] == ["Globex"]
 
 
 def test_the_judge_is_not_told_the_company_prices() -> None:
@@ -282,6 +286,23 @@ def test_a_business_serving_one_place_keeps_only_rivals_there() -> None:
     assert discovery._row(subject(), 1, c, judged, [(page, "")], 0.35, 2025) is not None
 
 
+def test_an_inferred_rival_needs_its_own_word_of_what_it_sells_or_a_second_source() -> None:
+    page = "https://g.example/"
+    levels = ("same_buyers", "same_problem", "same_budget")
+    judged: dict[str, Any] = {"class": {"value": "indirect"},
+                              **{k: {"value": "yes"} for k in levels}}  # fmt: skip
+    news = [{"url": "https://news.example/samsung-trains-students"}]
+    c = Candidate("G", "g.example", "inferred_overlap", news)
+    assert discovery._row(subject(), 1, c, judged, [(page, "")], 0.35, 2025) is None
+    sells = {"value": "IT courses", "citations": [{"url": page, "quote": "IT courses"}]}
+    assert discovery._row(subject(), 1, c, {**judged, "sells": sells}, [(page, "")], 0.35,
+                          2025) is not None  # fmt: skip
+    two = Candidate("G", "g.example", "inferred_overlap", [*news, {"url": "https://l.example/"}])
+    assert discovery._row(subject(), 1, two, judged, [(page, "")], 0.35, 2025) is not None
+    named = Candidate("G", "g.example", "named_by_source", news)
+    assert discovery._row(subject(), 1, named, judged, [(page, "")], 0.35, 2025) is not None
+
+
 def test_profile_values_cite_only_the_candidates_own_pages() -> None:
     # A rival list's line about another vendor was written down as this one's price.
     own = ("g.example",)
@@ -345,8 +366,13 @@ def test_subject_from_the_business_profile() -> None:
             f("target_industries", [{"name": "SaaS", "why": "..."}])]},
         {"key": "customer_evidence", "fields": [f("customer", ["BigCo"])]},
     ]}  # fmt: skip
-    dossier = {"competitors": [{"name": "Globex", "domain": None, "evidence_basis": ["x"]}]}
+    dossier = {"competitors": [
+        {"name": "Globex", "domain": None, "evidence_basis": ["x"]},
+        {"name": "Initech CRM", "domain": "initech.example"},
+        # A list's menu word the crawl put on the list's own domain.
+        {"name": "Careers", "domain": "listpublisher.example"}]}  # fmt: skip
     s = subject_of(bip, dossier)
+    assert [k["domain"] for k in s.known] == [None, "initech.example", None]
     assert s.name == "Acme" and s.offerings[0]["problems"] == ["lost deals"]
     assert s.facts["industry"] == ["CRM software"] and s.facts["target industries"] == ["SaaS"]
     assert s.exclude == {"bigco"} and s.known[0]["name"] == "Globex"
@@ -431,8 +457,12 @@ ROUTES: dict[str, Any] = {
 }  # fmt: skip
 
 
+searched: list[str] = []
+
+
 def exa(request: httpx.Request) -> httpx.Response:
     query = json.loads(request.content)["query"]
+    searched.append(query)
     if "alternatives" in query and "includeDomains" not in json.loads(request.content):
         urls = [(LISTING, "Top Acme alternatives"), ("https://hooli.example/", "Hooli")]
     else:
@@ -530,8 +560,12 @@ def test_discovery_finds_classifies_and_takes_the_review(
                   json={"items": [{"domain": "x.example", "action": "add"}]})  # fmt: skip
     assert bad.status_code == 422
 
-    # Again: what the user rejected stays out, what they added is in and read.
+    # Again: what the user rejected stays out, what they added is in and read; the
+    # searches the first run made are not made again (search.cache_hours).
+    asked = len(searched)
+    assert asked > 0
     c = run()["competitors"]
+    assert len(searched) == asked
     everyone = [i["domain"] for cls in c.values() for i in cls]
     assert "globex.example" not in everyone
     vandelay = next(i for cls in c.values() for i in cls if i["domain"] == "vandelay.example")

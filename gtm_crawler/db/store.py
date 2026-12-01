@@ -169,6 +169,7 @@ class CrawlStore:
                 priority_signals=e.signals,
                 discovered_via=e.discovered_via,
                 anchor_text=e.anchor_text,
+                lastmod=e.lastmod,
                 **extra,
             )  # fmt: skip
             for e in entries
@@ -190,7 +191,7 @@ class CrawlStore:
                 "state": UrlState.ELIGIBLE, "skip_reason": None,
                 **{c: stmt.excluded[c] for c in ("parent_url_id", "depth", "score",
                                                  "priority_signals", "discovered_via",
-                                                 "anchor_text")},
+                                                 "anchor_text", "lastmod")},
             },
             where=CrawlUrl.__table__.c.state == UrlState.DEFERRED,
         )  # fmt: skip

@@ -682,8 +682,26 @@ def _leaf(spec: Any, data: Any, refs: dict[str, dict[str, Any]], stats: dict[str
     if grounded is None:
         stats["number_not_in_evidence"] += 1
         return None
+    if kind == "price" and _scaled_only(str(value), [refs[i]["text"] for i in grounded]):
+        stats["invalid"] += 1  # "$4.9" from "$4.9M in pipeline": an amount, not a price
+        return None
     cited = [refs[i] for i in dict.fromkeys(grounded)]
     return _cited(value.strip() if isinstance(value, str) else value, cited)
+
+
+_SCALE = r"\s?(?:[KMB]\b|bn\b|million\b|billion\b|thousand\b)"
+
+
+def _scaled_only(value: str, texts: list[str]) -> bool:
+    """Whether a figure of ``value`` appears in the evidence only scaled ("4.9" only as
+    "$4.9M") while the value itself has no scale: an amount, not a price."""
+    for n in _ANY_NUMBER.findall(value):
+        if re.search(rf"(?<![\d.]){re.escape(n)}{_SCALE}", value, re.I):
+            continue
+        found = [m for t in texts for m in re.finditer(rf"(?<![\d.]){re.escape(n)}(?![\d])", t)]
+        if found and all(re.match(_SCALE, m.string[m.end() :], re.I) for m in found):
+            return True
+    return False
 
 
 def _plain(text: str) -> str:

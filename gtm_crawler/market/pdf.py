@@ -447,7 +447,9 @@ def extract_bytes(data: bytes, max_pages: int, max_chars: int, focus: Focus | No
     for a document longer than ``max_pages``, read the pages it points to (``targeting``)
     instead of the first ``max_pages``."""
     import pdfplumber  # type: ignore[import-not-found,unused-ignore]
-    from pdfminer.pdfdocument import PDFPasswordIncorrect  # type: ignore[import-not-found,unused-ignore]
+    from pdfminer.pdfdocument import (
+        PDFPasswordIncorrect,  # type: ignore[import-not-found,unused-ignore]
+    )
     from pdfminer.pdfparser import PDFSyntaxError  # type: ignore[import-not-found,unused-ignore]
 
     if not is_pdf(data):

@@ -53,22 +53,32 @@ _SELLING: set[str | None] = {"home", "pricing", "landing", "signup", "product", 
 _NOT_ARTICLES: set[str | None] = {*PAGE_KINDS, None} - {"blog", "resources", "case_study",
                                                          "comparison"}  # fmt: skip
 OFFER_KINDS = [
-    ("annual or volume discount", r"\b(?:save|get)\s+(?:up to\s+)?\d{1,2}\s?%|"
+    ("annual or volume discount", r"\b(?:annual(?:ly)?|yearly|per year)\b.{0,40}"
+                                  r"\b(?:save|get)\s+(?:up to\s+)?\d{1,2}\s?%|"
+                                  r"\b(?:save|get)\s+(?:up to\s+)?\d{1,2}\s?%.{0,40}"
+                                  r"\b(?:annual(?:ly)?|yearly|per year|volume|seats?)\b|"
+                                  r"\bvolume (?:discount|pricing)\b|"
                                   r"\b(?:two|2|three|3) months free\b|"
                                   r"\bbilled annually\b.{0,40}\b(?:save|discount|free)\b"),
     ("percentage discount", r"\b\d{1,2}\s?% off\b"),
     ("promo code", r"\b(?:promo|coupon|discount) code\b"),
     ("limited-time offer", r"\blimited[- ]time\b|\blaunch (?:offer|deal|pricing)\b|"
                            r"\bblack friday\b|\bearly[- ]bird\b"),
-    ("startup, nonprofit or education discount",
-     r"\b(?:startups?|non-?profits?|education(?:al)?|students?|NGOs?) "
-     r"(?:discount|program(?:me)?|pricing|plan)s?\b|"
-     r"\bdiscounts? for (?:startups|non-?profits|students|education)\b"),
-    # What consumer brands and shops offer.
-    ("free shipping", r"\bfree (?:shipping|delivery|returns)\b"),
+    ("group discount (student, military, nonprofit or startup)",
+     r"\b(?:startups?|non-?profits?|education(?:al)?|students?|military|veterans?|teachers?|"
+     r"NGOs?) (?:discount|program(?:me)?|pricing|plan)s?\b|"
+     r"\bdiscounts? for (?:startups|non-?profits|students|education|military|veterans|"
+     r"teachers)\b"),
+    # What consumer brands and shops offer. Not "offer free shipping": that is advice.
+    ("free shipping", r"(?<!offer )(?<!offers )(?<!offering )"
+                      r"\bfree (?:shipping|delivery|returns)\b"),
     ("bundle or multi-buy", r"\bbuy (?:one|1|two|2) get\b|\bBOGO\b|\bbundle (?:and|&) save\b|"
                             r"\bmix (?:and|&) match\b"),
-    ("first-order discount", r"\b(?:first|1st) (?:order|purchase)\b|"
+    # "first Order" alone is contract wording: it needs a saving beside it.
+    ("first-order discount", r"(?:%|\b(?:save|off|discount|free|deal)\b).{0,40}"
+                             r"\b(?:first|1st) (?:order|purchase)\b|"
+                             r"\b(?:first|1st) (?:order|purchase)\b.{0,40}"
+                             r"(?:%|\b(?:save|off|discount|free|deal)\b)|"
                              r"\bwelcome (?:offer|discount)\b"),
     ("gift with purchase", r"\bfree gift\b|\bgift with (?:purchase|order)\b"),
     ("seasonal sale", r"\b(?:summer|winter|spring|holiday|clearance|flash|warehouse|end[- ]of[- ]"

@@ -228,3 +228,15 @@ def test_a_company_selling_to_people_is_tagged_with_consumer_themes() -> None:
     got = themes(reader, SETTINGS, shop, RIVALS)
     assert asked[0] == themes_system(CONSUMER_THEMES)
     assert {t["theme"] for t in got["themes"]} == {"sustainability"}
+
+
+def test_only_a_partys_own_pages_say_how_it_positions_itself() -> None:
+    pack = {"positioning": {"tagline": cited("CRM live in one day", "https://www.globex.com/"),
+                            "claims": cited(["Revenue boost"], "https://getlatka.com/globex"),
+                            "pains": cited(["Slow tools"], "https://docs.globex.com/pains")},
+            "ads": {"ads": fact([{"headline": "Live in a day"}],
+                                [{"url": "https://ads.example/1", "quote": "Live in a day"}])}}
+    for domain in ("globex.com", None):  # given, or the one most of its pages are on
+        text, refs = party_evidence("Globex", pack, domain)
+        assert [r["text"].split(":")[0] for r in refs.values()] == ["tagline", "pains", "ads"]
+        assert "getlatka" not in text and "Revenue" not in text

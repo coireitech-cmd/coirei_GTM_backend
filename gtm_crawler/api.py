@@ -43,9 +43,9 @@ import hmac
 import sys
 import time
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.encoders import jsonable_encoder
@@ -57,24 +57,40 @@ from sqlalchemy import Engine, select, text
 from starlette.concurrency import run_in_threadpool
 
 from . import __version__
+from .actions import plan_view
 from .analysis import analysis_view, approved_count, rival_view
 from .business_profile import build_business_profile
+from .campaigns import CampaignImportError, import_campaigns, imports, performance, signals
+from .campaigns import rows as campaign_rows
 from .config import ConfigError, Settings, load_settings, secret_values
-from .connect import add_integration_routes
+from .connect import add_integration_routes, connections
 from .cost import company_costs
 from .db import make_engine
 from .db.evidence import EvidenceStore
 from .db.migrate import known_revisions, migration_head
-from .db.models import Crawl, CrawlJob, Organization, Product
+from .db.models import Crawl, Organization, Product
 from .deadletter import DeadLetterError, DeadLetters
 from .discovery import ReviewRequest, competitors_view, save_review
 from .documents import DocumentError, ingest_document
 from .domain import FINAL_JOB_STATES
 from .dossier import DOSSIER_FIELDS, build_dossier, clean_dossier
-from .jobs import JobStore, QueueFull
+from .experiments import (
+    ExperimentError,
+    decide,
+    design,
+    evaluate,
+    experiment_view,
+    experiments_of,
+    import_outcome,
+    learn,
+)
+from .jobs import JobStore, QueueFull, company_root
 from .live import Screenshots, recent_pages, stored_page
 from .log import configure_logging
 from .market.api import add_market_routes
+from .meta_ads import add_meta_ads_routes
+from .meta_publish import PublishError
+from .meta_publish import publish as publish_brief
 from .metrics import instrument_engine
 from .onboarding import VerificationRequest, onboarding_view, save_verification, verification
 from .own_social import own_social
@@ -83,6 +99,7 @@ from .progress import progress
 from .quality import quality_report
 from .questions import AnswerRequest, questions_view, save_answers
 from .rawstore import make_rawstore
+from .reasoning import reasoning_view
 from .social import social
 from .strategy import strategy_view
 from .tracing import continue_trace, span, traceparent
@@ -134,12 +151,43 @@ API_TAGS = [
                                             "requeue or discard."},
     {"name": "Market research", "description": "Industry and product market research runs, "
                                                "their reports, and market sizing."},
+    {"name": "Reasoning", "description": "Own campaign imports, diagnoses, ranked "
+                                         "recommendations a person decides, and experiments."},
     {"name": "Probes", "description": "Liveness and readiness for orchestrators."},
 ]  # fmt: skip
 Responses = dict[int | str, dict[str, Any]]
 NO_CRAWL: Responses = {404: {"description": "No crawl job with this id."}}
 NO_COMPANY: Responses = {404: {"description": "No company with this id."}}
 RESOLVED: Responses = {409: {"description": "The item does not exist or is already resolved."}}
+
+
+class CampaignImport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operator: str = Field(min_length=1, max_length=200)
+    csv: str = Field(min_length=1, max_length=20_000_000)
+    definition: dict[str, Any] | None = None
+    replace: bool = False
+    columns: dict[str, str] | None = None
+
+
+class PublishIn(BaseModel):
+    """Where and how much: the Meta ad account connection, the Facebook Page the ads run
+    as, the campaign's daily budget (minor currency unit) and the country targeted."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    connection_id: int
+    page_id: str = Field(min_length=1, max_length=40)
+    daily_budget: int = Field(gt=0)
+    country: str = Field(min_length=2, max_length=2)
+
+
+class Decision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["accepted", "rejected", "done"]
+    decided_by: str = Field(min_length=1, max_length=200)
 
 
 class CrawlRequest(BaseModel):
@@ -448,14 +496,8 @@ def create_app(settings: Settings, engine: Engine) -> FastAPI:
     def refresh(company_id: int, kind: str = "refresh") -> Any:
         """Queue a refresh of the company's profile, or a discovery of its competitors (or
         return its unfinished job)."""
-        with engine.connect() as conn:
-            root = conn.execute(
-                select(CrawlJob.root_url).where(CrawlJob.organization_id == company_id)
-                .order_by(CrawlJob.id.desc()).limit(1)
-            ).scalar() or "https://{}/".format(conn.execute(
-                select(Organization.registrable_domain).where(Organization.id == company_id)
-            ).scalar())  # fmt: skip
-        job, _ = jobs.create(root, settings.urls, kind=kind, trace=traceparent())
+        job, _ = jobs.create(company_root(engine, company_id), settings.urls, kind=kind,
+                             trace=traceparent())  # fmt: skip
         return job
 
     @app.post(
@@ -655,6 +697,303 @@ def create_app(settings: Settings, engine: Engine) -> FastAPI:
         `job` is the latest strategy job, perhaps still running."""
         company(company_id)
         return jsonable_encoder(strategy_view(engine, company_id))
+
+    # -- reasoning: campaign imports, diagnoses, recommendations, experiments ----------------
+    # Every route filters by the company in its path (organization_id); nothing here can
+    # change a campaign on any ad platform: experiments are records an operator sets up.
+
+    def _reasoning_error(exc: Exception) -> HTTPException:
+        text = str(exc)
+        code = status.HTTP_404_NOT_FOUND if text.startswith("no ") else \
+            status.HTTP_422_UNPROCESSABLE_ENTITY  # fmt: skip
+        return HTTPException(code, text)
+
+    @app.post(
+        "/v1/companies/{company_id}/campaigns",
+        dependencies=guarded,
+        tags=["Reasoning"],
+        summary="Import the company's own campaign results (CSV)",
+        status_code=status.HTTP_201_CREATED,
+        responses={**NO_COMPANY, 422: {"description": "Invalid file or definition."}},
+    )
+    def post_campaigns(company_id: int, body: CampaignImport) -> dict[str, Any]:
+        """Store an export of the company's own campaign metrics, private to it. `csv`:
+        columns platform, campaign_id, ad_group_id, ad_id, creative_id, day (YYYY-MM-DD),
+        impressions, clicks, spend, conversions, revenue, currency, and optionally reach,
+        frequency, link_clicks, landing_page_views, video_views, headline, primary_text,
+        description, cta, destination_url, format, asset_ref; or a Meta Ads Manager daily
+        export or Google Ads report as downloaded (`detected_format`). `columns` maps any
+        other header to one of these (Meta "Results" is never mapped on its own; the rest
+        is listed in `unmapped`). `definition`: how the conversions were counted and
+        attributed (`platform`, `event_name`, `counting` one_per_click or every,
+        `attribution_model`, `attribution_label`, `click_window_days`, `view_window_days`,
+        `includes_view_through`); required when the file has conversions. Rows that cannot
+        be right are listed in `rejected` and not stored; nothing is corrected. A row that
+        overlaps a stored one with other numbers is a conflict, rejected unless `replace`
+        (the stored row is then superseded, kept for provenance); the same numbers are a
+        duplicate. Queues a reasoning job (`reasoning_job_id`)."""
+        company(company_id)
+        try:
+            got = import_campaigns(engine, body.csv.encode(), body.operator, company_id,
+                                   body.definition, body.replace, body.columns)  # fmt: skip
+        except CampaignImportError as exc:
+            raise _reasoning_error(exc) from exc
+        return {**got, "reasoning_job_id": refresh(company_id, "reasoning").id}
+
+    @app.get(
+        "/v1/companies/{company_id}/campaigns/performance",
+        dependencies=guarded,
+        tags=["Reasoning"],
+        summary="The company's own campaign results at one level",
+        responses={**NO_COMPANY, 422: {"description": "Unknown level."}},
+    )
+    def get_performance(company_id: int, level: str = "campaign",
+                        since: date | None = None) -> Any:  # fmt: skip
+        """`level`: account, campaign, ad_group, ad or creative. Totals and CTR, link CTR,
+        CVR, CPC, CPA, CPM and ROAS per entity, kept apart by conversion definition and
+        currency, each with its formula, kind, currency and why it is unavailable (never
+        estimated). Superseded rows are not read."""
+        company(company_id)
+        try:
+            return jsonable_encoder(performance(engine, company_id, level, since))
+        except CampaignImportError as exc:
+            raise _reasoning_error(exc) from exc
+
+    @app.get(
+        "/v1/companies/{company_id}/campaigns/monitor",
+        dependencies=guarded,
+        tags=["Reasoning"],
+        summary="How the company's ads are doing now, and what moved",
+        responses=NO_COMPANY,
+    )
+    def get_monitor(company_id: int) -> Any:
+        """Rules only, no model, read live: each connected Meta ad account's sync state
+        (`accounts`), every campaign's totals and metrics over the last
+        `reasoning.period_days` of data (`period`, `campaigns`), and the `signals`: what
+        moved against the period before (proportions tested, Benjamini-Hochberg
+        adjusted, practically significant; spend and delivery rules), with severity.
+        Synced daily; the reasoning job reads the same signals and its diagnosis and
+        recommendations are at `GET .../reasoning`."""
+        company(company_id)
+        rows = campaign_rows(engine, company_id)
+        out: dict[str, Any] = {
+            "accounts": [{k: c[k] for k in ("id", "account_name", "status", "conversion_event",
+                                            "last_synced_at")}
+                         for c in connections(engine, company_id)
+                         if c["account_kind"] == "meta_ad_account"],
+            "signals": signals(rows, settings.reasoning), "period": None, "campaigns": []}
+        if rows:
+            until = max(r["day"] for r in rows)
+            since = until - timedelta(days=settings.reasoning.period_days - 1)
+            out["period"] = {"since": since, "until": until}
+            out["campaigns"] = performance(engine, company_id, "campaign", since)["items"]
+        return jsonable_encoder(out)
+
+    @app.get(
+        "/v1/companies/{company_id}/campaigns/plan",
+        dependencies=guarded,
+        tags=["Reasoning"],
+        summary="What to do now with the company's ads: the action plan",
+        responses=NO_COMPANY,
+    )
+    def get_plan(company_id: int) -> Any:
+        """Rules only, no model: work in progress (accepted, not done) first, then the
+        latest completed reasoning job's proposals: the campaign brief, then by rank (rule
+        actions, copy rewrites with their split-test plan, the agents' recommendations).
+        A dismissed rule or copy item stays away for `reasoning.period_days`. Accept,
+        dismiss or finish one with `POST .../recommendations/{id}/decision`. `synced`:
+        each Meta ad account's last sync; `unavailable`: what each agent was missing."""
+        company(company_id)
+        return jsonable_encoder(plan_view(engine, company_id, settings.reasoning))
+
+    @app.get(
+        "/v1/companies/{company_id}/campaigns/imports",
+        dependencies=guarded,
+        tags=["Reasoning"],
+        summary="The company's campaign imports",
+        responses=NO_COMPANY,
+    )
+    def get_imports(company_id: int) -> Any:
+        """Each import, newest first: operator, file hash, conversion definition, days
+        covered, rows stored and how many a later import superseded."""
+        company(company_id)
+        return jsonable_encoder(imports(engine, company_id))
+
+    @app.post(
+        "/v1/companies/{company_id}/reasoning",
+        dependencies=guarded,
+        tags=["Reasoning"],
+        summary="Run the marketing reasoning again",
+        status_code=status.HTTP_202_ACCEPTED,
+        responses=NO_COMPANY,
+    )
+    def post_reasoning(company_id: int) -> dict[str, Any]:
+        """Queue a reasoning job: experiments due are evaluated, then each workflow runs
+        on what is there (a completed strategy queues one on its own). If the company
+        already has an unfinished job, that job is returned."""
+        company(company_id)
+        return view(refresh(company_id, "reasoning").id)
+
+    @app.get(
+        "/v1/companies/{company_id}/reasoning",
+        dependencies=guarded,
+        tags=["Reasoning"],
+        summary="Diagnoses, ranked recommendations and experiment verdicts",
+        responses=NO_COMPANY,
+    )
+    def get_reasoning(company_id: int) -> Any:
+        """The latest completed reasoning job. `workflows`: performance, creative, audience
+        and funnel, each `inferred` (with `facts`, `hypotheses`, `missing`,
+        `recommendations`, each citing `facts_used` ids, `dropped`) or `unavailable` with
+        `missing` (what it needs; no model was asked). `recommendations`: ranked by
+        Python (`score`), each `proposed` until a person decides. `signals`: the period
+        comparisons with their tests, assumptions and caveats. `partial`: the job's
+        inference time ran out. `job` is the latest reasoning job."""
+        company(company_id)
+        return jsonable_encoder(reasoning_view(engine, company_id))
+
+    @app.post(
+        "/v1/companies/{company_id}/recommendations/{recommendation_id}/decision",
+        dependencies=guarded,
+        tags=["Reasoning"],
+        summary="Accept or reject a recommendation",
+        responses={**NO_COMPANY, 404: {"description": "No such proposed recommendation."}},
+    )
+    def post_decision(company_id: int, recommendation_id: int, body: Decision) -> Any:
+        """A person's decision: `accepted` or `rejected` on a proposed recommendation,
+        `done` on an accepted one. Only its status changes; nothing is sent to an ad
+        platform."""
+        company(company_id)
+        try:
+            return jsonable_encoder(decide(engine, company_id, recommendation_id, body.status,
+                                           body.decided_by))  # fmt: skip
+        except ExperimentError as exc:
+            raise _reasoning_error(exc) from exc
+
+    @app.post(
+        "/v1/companies/{company_id}/recommendations/{recommendation_id}/publish",
+        dependencies=guarded,
+        tags=["Reasoning"],
+        summary="Create an accepted campaign brief in Meta, paused",
+        responses={**NO_COMPANY, 409: {"description": "Not an accepted, unpublished brief, "
+                                                      "or Meta refused."}},
+    )
+    async def post_publish(company_id: int, recommendation_id: int, body: PublishIn) -> Any:
+        """Creates the brief in the company's connected Meta ad account: one campaign
+        (`daily_budget` in the account's minor currency unit), an ad set per brief ad set
+        (`country`), an ad per variant on the Facebook Page `page_id`, every one PAUSED:
+        nothing delivers until a person turns it on in Ads Manager. Needs a connection
+        granted `ads_management`. Returns the ids and how long each Meta call took."""
+        await run_in_threadpool(company, company_id)
+        try:
+            return jsonable_encoder(await publish_brief(
+                engine, settings, company_id, recommendation_id, body.connection_id,
+                body.page_id, body.daily_budget, body.country))  # fmt: skip
+        except PublishError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+
+    @app.post(
+        "/v1/companies/{company_id}/recommendations/{recommendation_id}/experiment",
+        dependencies=guarded,
+        tags=["Reasoning"],
+        summary="Design the experiment of an accepted recommendation",
+        status_code=status.HTTP_201_CREATED,
+        responses={**NO_COMPANY, 422: {"description": "Not accepted, no baseline, bad variants."}},
+    )
+    def post_experiment(company_id: int, recommendation_id: int, body: dict[str, Any]) -> Any:
+        """`primary_metric` ctr or cvr, `conversion_definition_id` (for cvr),
+        `measure_start`, `max_days`, and `variants`: exactly one `control` and one
+        `treatment`, each with `name`, `allocation_share` and `mappings` (platform,
+        campaign_id, ad_group_id, ad_id, creative_id). `randomisation`
+        platform_split_test, random_holdout or none (an observational comparison: never a
+        causal win or loss), `randomisation_source` (what randomised it; required unless
+        none), `audience_overlap_policy`. Python sizes it from the control's own 14-day
+        baseline; `status` `underpowered` when it would take too long."""
+        company(company_id)
+        try:
+            return jsonable_encoder(design(engine, company_id, recommendation_id, body,
+                                           settings.reasoning))  # fmt: skip
+        except ExperimentError as exc:
+            raise _reasoning_error(exc) from exc
+
+    @app.get(
+        "/v1/companies/{company_id}/experiments",
+        dependencies=guarded,
+        tags=["Reasoning"],
+        summary="The company's experiments",
+        responses=NO_COMPANY,
+    )
+    def get_experiments(company_id: int) -> Any:
+        company(company_id)
+        return jsonable_encoder(experiments_of(engine, company_id))
+
+    @app.get(
+        "/v1/companies/{company_id}/experiments/{experiment_id}",
+        dependencies=guarded,
+        tags=["Reasoning"],
+        summary="One experiment, its variants and its verdict",
+        responses={**NO_COMPANY, 404: {"description": "No such experiment."}},
+    )
+    def get_experiment(company_id: int, experiment_id: int) -> Any:
+        company(company_id)
+        try:
+            return jsonable_encoder(experiment_view(engine, company_id, experiment_id))
+        except ExperimentError as exc:
+            raise _reasoning_error(exc) from exc
+
+    @app.post(
+        "/v1/companies/{company_id}/experiments/{experiment_id}/outcomes",
+        dependencies=guarded,
+        tags=["Reasoning"],
+        summary="Import a variant's outcome",
+        status_code=status.HTTP_201_CREATED,
+        responses={**NO_COMPANY, 404: {"description": "No such experiment."}},
+    )
+    def post_outcome(company_id: int, experiment_id: int, body: dict[str, Any]) -> Any:
+        """A variant's result (`role`, `metric`, `numerator`, `denominator`,
+        `window_start`, `window_end`, `conversion_definition_id`, `source`), compared only
+        under the experiment's metric, window and definition. Queues a reasoning job,
+        which evaluates the experiment once its time has come."""
+        company(company_id)
+        try:
+            outcome_id = import_outcome(engine, company_id, experiment_id, body)
+        except ExperimentError as exc:
+            raise _reasoning_error(exc) from exc
+        return {"outcome_id": outcome_id, "reasoning_job_id": refresh(company_id,
+                                                                      "reasoning").id}  # fmt: skip
+
+    @app.post(
+        "/v1/companies/{company_id}/experiments/{experiment_id}/evaluate",
+        dependencies=guarded,
+        tags=["Reasoning"],
+        summary="Evaluate an experiment now",
+        responses={**NO_COMPANY, 404: {"description": "No such experiment."}},
+    )
+    def post_evaluate(company_id: int, experiment_id: int) -> Any:
+        """The experiment's verdict: `pending` (with when) until its window and attribution
+        lag are over and both variants reached the planned sample; then win, loss,
+        inconclusive or invalid_comparison, stored once. Never an early look."""
+        company(company_id)
+        try:
+            return jsonable_encoder(evaluate(engine, company_id, experiment_id))
+        except ExperimentError as exc:
+            raise _reasoning_error(exc) from exc
+
+    @app.post(
+        "/v1/companies/{company_id}/experiments/{experiment_id}/learning",
+        dependencies=guarded,
+        tags=["Reasoning"],
+        summary="Validate or retire what an experiment teaches",
+        responses={**NO_COMPANY, 404: {"description": "No such evaluated experiment."}},
+    )
+    def post_learning(company_id: int, experiment_id: int, body: dict[str, Any]) -> Any:
+        """`status` validated (from provisional) or deprecated (no longer given to the
+        reasoning workflows), `decided_by`, `confounders` (what may have skewed it)."""
+        company(company_id)
+        try:
+            return jsonable_encoder(learn(engine, company_id, experiment_id, body))
+        except ExperimentError as exc:
+            raise _reasoning_error(exc) from exc
 
     @app.get(
         "/v1/companies/{company_id}/progress",
@@ -1007,6 +1346,7 @@ def create_app(settings: Settings, engine: Engine) -> FastAPI:
 
     add_market_routes(app, settings, engine, guarded)
     add_integration_routes(app, settings.integrations, engine, guarded, company)
+    add_meta_ads_routes(app, settings, engine, guarded, company)
 
     @app.get("/v1/companies/{company_id}/social", dependencies=guarded,
              tags=["Integrations"], summary="Read the company's connected social accounts",

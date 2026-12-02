@@ -597,6 +597,9 @@ class IntegrationsSettings:
     frontend_return_url: str = ""
     meta_client_id: str = ""
     meta_client_secret: Secret = Secret("")
+    # A Facebook Login for Business configuration (its permissions are set in the App
+    # Dashboard): when set, Meta's consent asks for it instead of ``scope``.
+    meta_config_id: str = ""
     google_client_id: str = ""
     google_client_secret: Secret = Secret("")
     linkedin_client_id: str = ""
@@ -891,7 +894,8 @@ class LlmSettings:
     # Page text sent per call, in characters.
     max_chars: int = 4000
     max_tokens: int = 600
-    concurrency: int = 4
+    # Pages read at once: calls queue at the gate anyway (inference.py), one at a time.
+    concurrency: int = 1
     # Sent as ``reasoning_effort``: "none" stops a thinking model (Qwen3 on
     # Ollama) spending the token budget on a reasoning trace. Empty: not sent,
     # for endpoints that reject the parameter.
@@ -899,16 +903,30 @@ class LlmSettings:
     # The company profile (profile.py): evidence sent, in characters, and the answer's
     # budget, which a thinking model's reasoning also spends. The profile reasons
     # ("medium"): it infers the business model and value proposition. Ollama's
-    # default 4096-token context is too small: set OLLAMA_CONTEXT_LENGTH=16384.
+    # default 4096-token context is too small: see context_tokens.
     profile_max_chars: int = 14000
     profile_max_tokens: int = 8000
     profile_reasoning_effort: str = "medium"
     # A reasoning call on a laptop GPU takes two to four minutes.
     profile_timeout: float = 600.0
+    # The server's context window in tokens (Ollama: OLLAMA_CONTEXT_LENGTH, the same
+    # number). A prompt whose estimate plus its answer budget exceeds it is refused
+    # before any request (inference.check_context), never truncated. 16384 approved
+    # 2026-12-01 on an RTX 4060 8 GB with OLLAMA_KV_CACHE_TYPE=q8_0 and flash attention
+    # (reports/llm-bench-2026-12-01): f16 at this size spills off the GPU.
+    context_tokens: int = 16384
+    # The gate (inference.py): callers that may wait for the one slot, and for how long.
+    max_waiting: int = 4
+    wait_timeout: float = 1800.0
+    # "process": one gate per process (one worker). "postgres": also an advisory lock,
+    # for several worker processes on one GPU.
+    coordination: str = "process"
 
     def __post_init__(self) -> None:
         _secrets(self)
         _require_positive(self, "llm")
+        if self.coordination not in ("process", "postgres"):
+            raise ConfigError("llm.coordination: process or postgres")
         if self.model:
             # The key and page text go there: plain http only to this machine.
             url = urlsplit(self.base_url)
@@ -917,6 +935,34 @@ class LlmSettings:
                 or (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1"))
             ):
                 raise ConfigError("llm.base_url: https, or http on localhost only")
+
+
+@dataclass(frozen=True)
+class ReasoningSettings:
+    """The reasoning job (reasoning.py) and the campaign statistics (campaigns.py)."""
+
+    # Every model call of one reasoning job, waiting included; then it completes partial.
+    max_inference_seconds: float = 3600.0
+    # A period-over-period signal: this many days against the days before.
+    period_days: int = 14
+    # Practical significance: a relative change at least this large, with at least
+    # min_events events (clicks, conversions) in both periods.
+    min_relative_effect: float = 0.10
+    min_events: int = 10
+    # The Performance workflow needs this many impressions in the last 90 days.
+    min_impressions: int = 1000
+    # The Audience workflow needs this many non-thin voice items.
+    min_voice_items: int = 10
+    # An experiment that would run longer is underpowered, not runnable.
+    max_experiment_days: int = 56
+    # One workflow call's answer budget (thinking included) and its reasoning effort.
+    max_tokens: int = 4000
+    reasoning_effort: str = "medium"
+
+    def __post_init__(self) -> None:
+        _require_positive(self, "reasoning")
+        if self.min_relative_effect >= 1:
+            raise ConfigError("reasoning.min_relative_effect: a fraction below 1")
 
 
 @dataclass(frozen=True)
@@ -951,6 +997,7 @@ class Settings:
     cost: CostSettings = field(default_factory=CostSettings)
     market: MarketSettings = field(default_factory=MarketSettings)
     llm: LlmSettings = field(default_factory=LlmSettings)
+    reasoning: ReasoningSettings = field(default_factory=ReasoningSettings)
 
     def __post_init__(self) -> None:
         if self.app.env in FAIL_CLOSED_PROFILES:

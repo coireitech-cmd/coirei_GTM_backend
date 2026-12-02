@@ -405,7 +405,8 @@ def test_ask_with_a_model_keeps_only_cited_sentences(engine: Engine, clean: None
 
     original = llm.ChatModel.__init__
 
-    def patched(self: llm.ChatModel, market: MarketSettings, transport: object = None) -> None:
+    def patched(self: llm.ChatModel, market: MarketSettings, transport: object = None,
+                **_: object) -> None:  # fmt: skip
         original(self, market, httpx.MockTransport(model))
 
     llm.ChatModel.__init__ = patched  # type: ignore[method-assign]

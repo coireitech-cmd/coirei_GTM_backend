@@ -41,14 +41,18 @@ def engine() -> Iterator[Engine]:
 @pytest.fixture(autouse=True)
 def no_job_left_queued(request: pytest.FixtureRequest) -> Iterator[None]:
     """A completed analysis or voc job queues its follow-up (worker.chain); one a test
-    leaves queued would be claimed by a later test's worker instead of its own job."""
+    leaves queued would be claimed by a later test's worker instead of its own job. A
+    connected Meta ad account a test leaves would be synced by a later test's sweep."""
     yield
     if "engine" in request.fixturenames:
-        from gtm_crawler.db.models import CrawlJob
+        from gtm_crawler.db.models import CrawlJob, SocialConnection
 
         with request.getfixturevalue("engine").begin() as connection:
             connection.execute(update(CrawlJob).where(CrawlJob.status == "queued")
                                .values(status="failed"))  # fmt: skip
+            connection.execute(update(SocialConnection)
+                               .where(SocialConnection.account_kind == "meta_ad_account")
+                               .values(status="revoked"))  # fmt: skip
 
 
 @pytest.fixture

@@ -72,14 +72,22 @@ def _clean(text: str | None) -> str:
     return " ".join(html.unescape(_TAGS.sub(" ", text or "")).split())[:MAX_TEXT]
 
 
+# Feeds that are not a blog: a shop's product catalogue (Shopify collections/products) and
+# investor relations (an investor/ir host or path, SEC filings).
+_NOT_A_BLOG = re.compile(
+    r"//(?:investors?|ir)\.|/collections/|/products?(?:[/.?]|$)|investor|/ir/|sec[-_]?filings",
+    re.I)  # fmt: skip
+
+
 def feed_url(site: list[SitePage]) -> str | None:
-    """The blog's RSS/Atom feed its pages announce (not a comments feed)."""
+    """The blog's RSS/Atom feed its pages announce (not a comments, catalogue or investor
+    feed)."""
     for p in site:
         for tag in _LINK_TAG.findall(p.html):
             href = _HREF.search(tag)
             if _FEED_TYPE.search(tag) and href:
                 url = urljoin(p.url, html.unescape(href.group(1).decode("utf-8", "replace")))
-                if "comments" not in url.lower():
+                if "comments" not in url.lower() and not _NOT_A_BLOG.search(url):
                     return url
     return None
 
@@ -415,7 +423,12 @@ _TOOL_WORDS = re.compile(r"\b(?:software|tools?|platforms?|apps?|solutions?)$", 
 def _best(category: str, you: dict[str, Any]) -> str:
     """"best <category>" as the company's buyers would search it: "... tools" for a
     business buyer, the bare category for people, "... in <city>" for a shop people
-    walk into (offline delivery, its headquarters' city)."""
+    walk into (offline delivery, its headquarters' city). A list of categories ("a, b & c")
+    is its first item, lowercased but for acronyms; nothing left gives ""."""
+    first = re.split(r"[,;&]", category)[0]
+    category = " ".join(w if w.isupper() else w.lower() for w in first.split())
+    if not category:
+        return ""
     if _value(you, "business", "customer_type") not in CONSUMER_TYPES:
         return f"best {category}" + ("" if _TOOL_WORDS.search(category) else " tools")
     city = next(iter(_strings(_value(you, "business", "headquarters"))), "").split(",")[0]
@@ -432,8 +445,8 @@ def buyer_queries(rivals: list[dict[str, Any]], n: int,
     for r in rivals:
         out.append(f"{r['name']} alternatives")
         category = next(iter(_strings(_value(r["pack"], "business", "category"))), None)
-        if category:
-            out.append(_best(category, you or {}))
+        if category and (best := _best(category, you or {})):
+            out.append(best)
     return list(dict.fromkeys(out))[:max(n, 0)]
 
 
@@ -636,13 +649,14 @@ def _day(item: dict[str, Any]) -> date | None:
     return date.fromisoformat(item["published"]) if item.get("published") else None
 
 
-def _campaigns(items: list[dict[str, Any]], tags: dict[int, dict[str, Any]]
+def _campaigns(items: list[dict[str, Any]], tags: dict[int, dict[str, Any]], since: int
                ) -> list[dict[str, Any]]:  # fmt: skip
-    """A product, theme or hashtag carried by two or more dated items within 30 days
-    (the busiest such window of each), most items first."""
+    """A product, theme or hashtag carried by two or more items within 30 days (the
+    busiest such window of each), most items first. Only items dated on or after the
+    ordinal day ``since``: an older run is not a current campaign."""
     labels: dict[tuple[str, str], list[int]] = {}
     for i, it in enumerate(items):
-        if _day(it) is None:
+        if (day := _day(it)) is None or day.toordinal() < since:
             continue
         tag = tags.get(i) or {}
         for kind in ("product", "theme"):
@@ -701,7 +715,7 @@ def marketing(items: list[dict[str, Any]], tags: dict[int, dict[str, Any]],
     for p in platforms:
         channels.setdefault(p, {"items_90d": 0, "last_post": None,
                                 "note": "linked; no post collected"})  # fmt: skip
-    campaigns = _campaigns(items, tags)
+    campaigns = _campaigns(items, tags, since)
     shared: dict[str, tuple[str, set[str]]] = {}
     for it in items:
         # A title of a few words ("Snov.io", "Rival on X") names the profile, not a post.
@@ -733,7 +747,8 @@ def marketing(items: list[dict[str, Any]], tags: dict[int, dict[str, Any]],
         "campaigns": fact([{k: v for k, v in c.items() if k != "citations"} for c in campaigns],
                           [x for c in campaigns for x in c["citations"]][:MAX_CITED * 2],
                           "inferred", "a product, theme or hashtag on two or more posts "
-                          f"within {CAMPAIGN_DAYS} days") if campaigns
+                          f"within {CAMPAIGN_DAYS} days, in the last {SOCIAL_DAYS} days"
+                          ) if campaigns  # fmt: skip
         else unavailable("no product, theme or hashtag recurs across its dated posts"),
         "distribution": fact(crossed, [cite(it["url"], it["title"]) for it in items
                                        if _norm(it.get("title")) in crossed_keys][:MAX_CITED],

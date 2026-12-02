@@ -54,7 +54,18 @@ CRAWL_STATUSES = ("running", "paused", "completed", "partial", "failed")
 JOB_STATUSES = tuple(s.value for s in JobState)
 # A crawl fetches; a refresh re-reads stored evidence (new documents, new prompts); a
 # discovery searches for the company's competitors (discovery.py).
-JOB_KINDS = ("crawl", "refresh", "discovery", "analysis", "voc", "strategy")
+JOB_KINDS = ("crawl", "refresh", "discovery", "analysis", "voc", "strategy", "reasoning")
+# inference.py: answered (the endpoint replied), valid / invalid (a workflow's checks of
+# the answer), busy (no slot), timeout, too_long (refused, or cut by the server), error.
+INFERENCE_STATUSES = ("answered", "valid", "invalid", "busy", "timeout", "too_long", "error")
+COUNTINGS = ("one_per_click", "every")
+RECOMMENDATION_STATUSES = ("proposed", "accepted", "rejected", "done")
+EXPERIMENT_STATUSES = ("designed", "underpowered", "evaluated")
+VERDICTS = ("pending", "win", "loss", "inconclusive", "invalid_comparison")
+# What an evaluated experiment teaches: provisional until a person validates or retires it.
+LEARNING_STATUSES = ("provisional", "validated", "deprecated")
+VARIANT_ROLES = ("control", "treatment")
+ATTRIBUTION_MODELS = ("last_click", "first_click", "linear", "data_driven", "other")
 VOICE_ORIGINS = ("search", "fetch", "feed", "import")
 PACK_TIERS = ("full", "light")
 COMPETITOR_CLASSES = ("direct", "indirect", "substitute", "emerging")
@@ -1028,14 +1039,17 @@ class SocialCapture(Base):
 
 
 SOCIAL_PROVIDERS = ("meta", "google", "linkedin")
-SOCIAL_ACCOUNT_KINDS = ("instagram", "facebook_page", "youtube", "linkedin_page")
+SOCIAL_ACCOUNT_KINDS = ("instagram", "facebook_page", "youtube", "linkedin_page",
+                        "meta_ad_account")  # fmt: skip
 CONNECTION_STATUSES = ("connected", "expired", "revoked")
 
 
 class SocialConnection(Base):
     """A social account a company connected (OAuth; connect.py): its provider, the
     account, the scopes granted and its tokens, encrypted (``integrations.encryption_key``).
-    ``expired``: the token could not be refreshed; the user reconnects."""
+    ``expired``: the token could not be refreshed; the user reconnects. A
+    ``meta_ad_account`` (meta_ads.py) also keeps the Meta action type counted as a
+    conversion (``conversion_event``) and when its ad results were last pulled."""
 
     __tablename__ = "social_connection"
     __table_args__ = (
@@ -1056,6 +1070,8 @@ class SocialConnection(Base):
     refresh_enc: Mapped[bytes | None] = mapped_column(LargeBinary)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(Text)
+    conversion_event: Mapped[str | None] = mapped_column(Text)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _created_at()
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True),
                                                  server_default=func.now())  # fmt: skip
@@ -1110,4 +1126,252 @@ class LlmPageResult(Base):
     model: Mapped[str] = mapped_column(Text, primary_key=True)
     prompt_version: Mapped[str] = mapped_column(Text, primary_key=True)
     result: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = _created_at()
+
+
+class InferenceCall(Base):
+    """One model call (``inference.py``): for which company, job and workflow, the
+    model and its digest, the hash of the prompt, how it ended, and when it held the
+    gate (``started_at`` .. ``finished_at``; calls never overlap). A reasoning workflow
+    also keeps its validated ``output`` here, its cache. Pruned after 90 days."""
+
+    __tablename__ = "inference_call"
+    __table_args__ = (CheckConstraint(_in("status", INFERENCE_STATUSES), name="status"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    organization_id: Mapped[int | None] = mapped_column(ForeignKey("organization.id"),
+                                                        index=True)  # fmt: skip
+    job_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
+    workflow: Mapped[str | None] = mapped_column(Text)
+    model: Mapped[str] = mapped_column(Text)
+    model_digest: Mapped[str] = mapped_column(Text, server_default="")
+    prompt_version: Mapped[str | None] = mapped_column(Text)
+    input_sha256: Mapped[str] = mapped_column(Text, index=True)
+    context_refs: Mapped[Any | None] = mapped_column(JSONB(none_as_null=True))
+    output: Mapped[Any | None] = mapped_column(JSONB(none_as_null=True))
+    status: Mapped[str] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    dropped: Mapped[int] = mapped_column(Integer, server_default="0")
+    latency_ms: Mapped[int] = mapped_column(Integer)
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _created_at()
+
+
+class ConversionDefinition(Base):
+    """How one campaign import's conversions were counted and attributed (campaigns.py):
+    rows under different definitions are never compared."""
+
+    __tablename__ = "conversion_definition"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "import_id"),
+        CheckConstraint(_in("counting", COUNTINGS), name="counting"),
+        CheckConstraint(_in("attribution_model", ATTRIBUTION_MODELS), name="attribution_model"),
+    )  # fmt: skip
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organization.id"))
+    import_id: Mapped[str] = mapped_column(Text)
+    platform: Mapped[str] = mapped_column(Text)
+    event_name: Mapped[str] = mapped_column(Text)
+    counting: Mapped[str] = mapped_column(Text)
+    attribution_model: Mapped[str] = mapped_column(Text)
+    attribution_label: Mapped[str | None] = mapped_column(Text)
+    click_window_days: Mapped[int] = mapped_column(Integer)
+    view_window_days: Mapped[int] = mapped_column(Integer, server_default="0")
+    includes_view_through: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    created_at: Mapped[datetime] = _created_at()
+
+
+class CampaignMetric(Base):
+    """One day of one of the company's own campaigns (or ad group, ad), from an operator's
+    export (campaigns.py). Private to ``organization_id``; never estimated or corrected.
+    One canonical row per grain: a row a later import replaced keeps its place, with
+    ``superseded_by`` naming that import, and is no longer read."""
+
+    __tablename__ = "campaign_metric"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "platform", "campaign_id", "ad_group_id", "ad_id",
+                         "day", "import_id", name="uq_campaign_metric_key"),
+        Index("ix_campaign_metric_organization_id_day", "organization_id", "day"),
+        Index("uq_campaign_metric_canonical", "organization_id", "platform", "campaign_id",
+              "ad_group_id", "ad_id", "day", unique=True,
+              postgresql_where=text("superseded_by IS NULL")),
+    )  # fmt: skip
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organization.id"))
+    import_id: Mapped[str] = mapped_column(Text)
+    conversion_definition_id: Mapped[int | None] = mapped_column(
+        ForeignKey("conversion_definition.id"))  # fmt: skip
+    operator: Mapped[str] = mapped_column(Text)
+    raw_sha256: Mapped[str] = mapped_column(Text)
+    platform: Mapped[str] = mapped_column(Text)
+    campaign_id: Mapped[str] = mapped_column(Text)
+    ad_group_id: Mapped[str] = mapped_column(Text, server_default="")
+    ad_id: Mapped[str] = mapped_column(Text, server_default="")
+    creative_id: Mapped[str | None] = mapped_column(Text)
+    day: Mapped[date] = mapped_column(Date)
+    impressions: Mapped[int] = mapped_column(BigInteger)
+    clicks: Mapped[int] = mapped_column(BigInteger)
+    spend: Mapped[Decimal] = mapped_column(Numeric(18, 4))
+    conversions: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
+    revenue: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
+    currency: Mapped[str] = mapped_column(Text)
+    # As exported, when the export has them; reach and frequency are never summed.
+    reach: Mapped[int | None] = mapped_column(BigInteger)
+    frequency: Mapped[float | None] = mapped_column(Float)
+    link_clicks: Mapped[int | None] = mapped_column(BigInteger)
+    landing_page_views: Mapped[int | None] = mapped_column(BigInteger)
+    video_views: Mapped[int | None] = mapped_column(BigInteger)
+    superseded_by: Mapped[str | None] = mapped_column(Text)
+    superseded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _created_at()
+
+
+class AdCreative(Base):
+    """The text and metadata of one of the company's own creatives, from a campaign
+    import (campaigns.py); the latest import's values. No image or video is read."""
+
+    __tablename__ = "ad_creative"
+    __table_args__ = (UniqueConstraint("organization_id", "platform", "creative_id"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organization.id"))
+    platform: Mapped[str] = mapped_column(Text)
+    creative_id: Mapped[str] = mapped_column(Text)
+    ad_id: Mapped[str] = mapped_column(Text, server_default="")
+    headline: Mapped[str | None] = mapped_column(Text)
+    primary_text: Mapped[str | None] = mapped_column(Text)
+    description: Mapped[str | None] = mapped_column(Text)
+    cta: Mapped[str | None] = mapped_column(Text)
+    destination_url: Mapped[str | None] = mapped_column(Text)
+    format: Mapped[str | None] = mapped_column(Text)
+    asset_ref: Mapped[str | None] = mapped_column(Text)
+    import_id: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = _created_at()
+
+
+class Recommendation(Base):
+    """A reasoning workflow's recommendation, ranked by Python (experiments.rank).
+    Proposed until a person accepts or rejects it; only an accepted one becomes an
+    experiment. ``decided_by``: an operator label in the MVP, a user id in production."""
+
+    __tablename__ = "recommendation"
+    __table_args__ = (CheckConstraint(_in("status", RECOMMENDATION_STATUSES), name="status"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organization.id"), index=True)
+    job_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    workflow: Mapped[str] = mapped_column(Text)
+    rank: Mapped[int] = mapped_column(Integer)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    facts: Mapped[list[Any]] = mapped_column(JSONB)
+    score: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    status: Mapped[str] = mapped_column(Text, server_default="proposed")
+    decided_by: Mapped[str | None] = mapped_column(Text)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _created_at()
+
+
+class Experiment(Base):
+    """The test of one accepted recommendation (experiments.py): its hypothesis, primary
+    metric under one conversion definition, the sizing Python computed, the measurement
+    window and attribution lag, and once evaluated its verdict."""
+
+    __tablename__ = "experiment"
+    __table_args__ = (
+        CheckConstraint(_in("status", EXPERIMENT_STATUSES), name="status"),
+        CheckConstraint(_in("verdict", VERDICTS), name="verdict"),
+        CheckConstraint(_in("learning_status", LEARNING_STATUSES), name="learning_status"),
+    )  # fmt: skip
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organization.id"), index=True)
+    recommendation_id: Mapped[int] = mapped_column(ForeignKey("recommendation.id"))
+    hypothesis: Mapped[str] = mapped_column(Text)
+    primary_metric: Mapped[str] = mapped_column(Text)
+    metric_kind: Mapped[str] = mapped_column(Text)
+    conversion_definition_id: Mapped[int | None] = mapped_column(
+        ForeignKey("conversion_definition.id"))  # fmt: skip
+    alpha: Mapped[float] = mapped_column(Float)
+    power: Mapped[float] = mapped_column(Float)
+    mde: Mapped[float] = mapped_column(Float)
+    baseline: Mapped[float | None] = mapped_column(Float)
+    min_sample_per_variant: Mapped[int | None] = mapped_column(BigInteger)
+    measure_start: Mapped[date] = mapped_column(Date)
+    measure_end: Mapped[date] = mapped_column(Date)
+    attribution_lag_days: Mapped[int] = mapped_column(Integer)
+    max_days: Mapped[int] = mapped_column(Integer)
+    stop_rule: Mapped[str] = mapped_column(Text)
+    design: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    status: Mapped[str] = mapped_column(Text)
+    verdict: Mapped[str] = mapped_column(Text, server_default="pending")
+    diff: Mapped[float | None] = mapped_column(Float)
+    ci_low: Mapped[float | None] = mapped_column(Float)
+    ci_high: Mapped[float | None] = mapped_column(Float)
+    p_value: Mapped[float | None] = mapped_column(Float)
+    evaluation: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    learning_status: Mapped[str | None] = mapped_column(Text)
+    confounders: Mapped[list[Any] | None] = mapped_column(JSONB(none_as_null=True))
+    learning_decided_by: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _created_at()
+
+
+class ExperimentVariant(Base):
+    """Exactly one control and one treatment per experiment."""
+
+    __tablename__ = "experiment_variant"
+    __table_args__ = (
+        UniqueConstraint("experiment_id", "role"),
+        CheckConstraint(_in("role", VARIANT_ROLES), name="role"),
+    )  # fmt: skip
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    experiment_id: Mapped[int] = mapped_column(ForeignKey("experiment.id"))
+    role: Mapped[str] = mapped_column(Text)
+    name: Mapped[str] = mapped_column(Text)
+    allocation_share: Mapped[float] = mapped_column(Float)
+
+
+class VariantMapping(Base):
+    """A campaign, ad group or ad that makes up one variant: an id belongs to one
+    variant of an experiment only."""
+
+    __tablename__ = "variant_mapping"
+    __table_args__ = (
+        UniqueConstraint("experiment_id", "platform", "campaign_id", "ad_group_id", "ad_id",
+                         name="uq_variant_mapping_key"),
+    )  # fmt: skip
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    variant_id: Mapped[int] = mapped_column(ForeignKey("experiment_variant.id"), index=True)
+    experiment_id: Mapped[int] = mapped_column(ForeignKey("experiment.id"))
+    platform: Mapped[str] = mapped_column(Text)
+    campaign_id: Mapped[str] = mapped_column(Text)
+    ad_group_id: Mapped[str] = mapped_column(Text, server_default="")
+    ad_id: Mapped[str] = mapped_column(Text, server_default="")
+    creative_id: Mapped[str | None] = mapped_column(Text)
+
+
+class Outcome(Base):
+    """A variant's result on a metric over a window under one conversion definition:
+    computed from imported campaign rows, or imported as such (``source``)."""
+
+    __tablename__ = "outcome"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    experiment_id: Mapped[int] = mapped_column(ForeignKey("experiment.id"), index=True)
+    variant_id: Mapped[int] = mapped_column(ForeignKey("experiment_variant.id"))
+    metric: Mapped[str] = mapped_column(Text)
+    numerator: Mapped[float] = mapped_column(Float)
+    denominator: Mapped[float] = mapped_column(Float)
+    value: Mapped[float | None] = mapped_column(Float)
+    window_start: Mapped[date] = mapped_column(Date)
+    window_end: Mapped[date] = mapped_column(Date)
+    conversion_definition_id: Mapped[int | None] = mapped_column(
+        ForeignKey("conversion_definition.id"))  # fmt: skip
+    source: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = _created_at()

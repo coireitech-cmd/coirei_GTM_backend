@@ -953,7 +953,11 @@ Users connect their own accounts (`connect.py`, `[integrations]`): `POST
 consent URL; the provider returns to `/v1/integrations/{provider}/callback`,
 then to `integrations.frontend_return_url`. `GET .../integrations` lists them
 (never tokens), `DELETE .../integrations/{id}` revokes and forgets one. Tokens
-are Fernet-encrypted. The analysis view's `you_social` is the company's own
+are Fernet-encrypted. Meta also shares the user's ad accounts (`ads_read`): their
+results are synced daily into the company's campaign rows for the reasoning engine
+(`meta_ads.py`, docs/REASONING.md "Monitoring connected Meta ads"). Each reasoning run
+then proposes rule actions, rewrites of weak ads and a campaign brief from competitors'
+imported ads; `GET /v1/companies/{id}/campaigns/plan` lists what to do now. The analysis view's `you_social` is the company's own
 column: public metrics read like a competitor's, and `private` (reach, saves,
 shares, impressions, watch time, audience) shown only to the company and never
 compared. Meta, Google (sensitive YouTube Analytics scope) and LinkedIn

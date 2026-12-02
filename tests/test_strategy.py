@@ -15,7 +15,7 @@ import httpx
 import pytest
 from sqlalchemy import Engine, insert, select, update
 
-from gtm_crawler import strategy, voc, worker
+from gtm_crawler import reasoning, strategy, voc, worker
 from gtm_crawler.analysis import NO_MODEL
 from gtm_crawler.config import LlmSettings
 from gtm_crawler.db.models import CrawlJob, Organization
@@ -68,11 +68,13 @@ def test_chain_queues_voc_after_analysis_and_strategy_after_voc(
     assert voc is not None and voc.kind == "voc" and voc.status == "queued"
     strategy = chain(jobs, settings, done(jobs, voc.id))
     assert strategy is not None and strategy.kind == "strategy"
-    assert chain(jobs, settings, done(jobs, strategy.id)) is None
+    reasoning = chain(jobs, settings, done(jobs, strategy.id))
+    assert reasoning is not None and reasoning.kind == "reasoning"
+    assert chain(jobs, settings, done(jobs, reasoning.id)) is None
     crawl, _ = jobs.create("https://chain-a.example/", settings.urls)
     assert chain(jobs, settings, done(jobs, crawl.id)) is None
     assert [k for k, _ in kinds(engine, "https://chain-a.example/")] == [
-        "analysis", "voc", "strategy", "crawl"]  # fmt: skip
+        "analysis", "voc", "strategy", "reasoning", "crawl"]  # fmt: skip
 
 
 @pytest.mark.db
@@ -120,7 +122,7 @@ def test_the_worker_chains_completed_jobs_only(
 # -- progress --------------------------------------------------------------------------
 
 NONE: dict[str, Any] = {"crawl": None, "discovery": None, "analysis": None, "voc": None,
-                        "strategy": None}  # fmt: skip
+                        "strategy": None, "reasoning": None}  # fmt: skip
 
 
 def state(steps: list[dict[str, Any]], step: str) -> str:
@@ -162,6 +164,11 @@ def test_progress_running_failed_paused_and_done() -> None:
     assert state(s, "strategy") == "running"
     s = steps_of({**base, "analysis": (3, "completed"), "voc": (4, "completed"),
                   "strategy": (5, "completed")}, approved=1)  # fmt: skip
+    assert state(s, "reasoning") == "not_started"
+    assert next_action(s) == "run the reasoning (POST /v1/companies/{id}/reasoning)"
+    s = steps_of({**base, "analysis": (3, "completed"), "voc": (4, "completed"),
+                  "strategy": (5, "completed"), "reasoning": (6, "completed")},
+                 approved=1)  # fmt: skip
     assert {x["state"] for x in s} == {"done"} and next_action(s) is None
 
 
@@ -246,6 +253,7 @@ def analysed(engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 
     monkeypatch.setattr(voc, "PageReader", reader)
     monkeypatch.setattr(strategy, "PageReader", reader)
+    monkeypatch.setattr(reasoning, "PageReader", reader)
     site = FakeSite({**ana.disc.ROUTES, "https://www.g2.com/robots.txt":
                      ("text/plain", b"User-agent: *\nDisallow: /\n")})  # fmt: skip
     job = api.post(f"/v1/companies/{company}/competitors/analyse").json()["crawl_id"]
@@ -297,6 +305,9 @@ def test_analysis_chains_voc_then_strategy_end_to_end(
     plays = body["parts"]["plan"]["plays"]
     assert plays[0]["rank"] == 1 and plays[0]["draft"]["format"] in FORMATS
     assert plays[0]["first_step"] == "Email the CRM pitch" and set(plays[0]["facts"]) <= set(ids)
+    # The strategy queued its reasoning.
+    why = latest_job(engine, company, "reasoning")
+    assert ana.run(engine, settings, site, why, api, voc_search) == "COMPLETED"
     steps = api.get(f"/v1/companies/{company}/progress").json()["steps"]
     assert {s["step"]: s["state"] for s in steps} == dict.fromkeys(STEPS, "done")
 
@@ -315,6 +326,9 @@ def test_strategy_without_voc_says_so(
     assert body["inputs"]["voice_note"] == ("no completed voice-of-customer job: buyer "
                                             "pains are not used")  # fmt: skip
     assert body["facts"] and not any("customers ·" in f["text"] for f in body["facts"])
+    # The strategy queued its reasoning: let it finish before asking for the strategy again.
+    why = latest_job(engine, company, "reasoning")
+    assert ana.run(engine, settings, site, why, api) == "COMPLETED"
 
     # The model down: no part written, so the job fails and the good strategy stays.
     down = api.post(f"/v1/companies/{company}/strategy").json()["crawl_id"]

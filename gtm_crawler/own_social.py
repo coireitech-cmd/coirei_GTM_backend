@@ -353,7 +353,8 @@ async def own_social(engine: Engine, settings: Settings, organization_id: int, n
         return {"items": [], "accounts": {}, "notes": [],
                 "private": unavailable("account connections are not configured "
                                        "(integrations.encryption_key)")}  # fmt: skip
-    rows = await run_in_threadpool(stored, engine, organization_id)
+    rows = [r for r in await run_in_threadpool(stored, engine, organization_id)
+            if r.account_kind in KIND_CHANNEL]  # ad accounts: meta_ads.py
     items: list[dict[str, Any]] = []
     accounts: dict[str, dict[str, Any]] = {}
     private: dict[str, Any] = {}

@@ -11,7 +11,7 @@ import pytest
 from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, update
 
 from gtm_crawler.config import IntegrationsSettings, Secret, Settings
 from gtm_crawler.connect import (
@@ -28,6 +28,7 @@ from gtm_crawler.connect import (
     token_for,
     unseal,
 )
+from gtm_crawler.db.models import SocialConnection
 from gtm_crawler.db.store import ensure_organization
 
 KEY = Fernet.generate_key().decode()
@@ -76,6 +77,7 @@ def test_authorize_urls_ask_read_only_scopes_and_google_uses_pkce() -> None:
     assert meta.netloc == "www.facebook.com"
     assert q["redirect_uri"] == "https://api.example.com/v1/integrations/meta/callback"
     assert "instagram_manage_insights" in q["scope"] and "publish" not in q["scope"]
+    assert "ads_read" in q["scope"] and "ads_management" not in q["scope"]
     assert read_state(S, q["state"], "meta")["o"] == 7
     assert "m-secret" not in authorize_url(S, 7, "meta")  # the secret never goes to the browser
     g = {k: v[0] for k, v in parse_qs(urlsplit(authorize_url(S, 7, "google")).query).items()}
@@ -83,6 +85,18 @@ def test_authorize_urls_ask_read_only_scopes_and_google_uses_pkce() -> None:
     assert "yt-analytics.readonly" in g["scope"]
     li = {k: v[0] for k, v in parse_qs(urlsplit(authorize_url(S, 7, "linkedin")).query).items()}
     assert all(s.startswith("r_") for s in li["scope"].split())
+
+
+def test_meta_login_for_business_sends_the_configuration_not_scopes() -> None:
+    from dataclasses import replace
+
+    business = replace(S, meta_config_id="2413303642805491")
+    q = {k: v[0] for k, v in parse_qs(urlsplit(authorize_url(business, 7, "meta")).query).items()}
+    assert q["config_id"] == "2413303642805491" and "scope" not in q
+    assert (q["response_type"], q["override_default_response_type"]) == ("code", "true")
+    assert read_state(business, q["state"], "meta")["o"] == 7
+    # Google and LinkedIn are unchanged.
+    assert "scope" in parse_qs(urlsplit(authorize_url(business, 7, "google")).query)
 
 
 def test_bad_integration_urls_are_refused() -> None:
@@ -113,8 +127,10 @@ def test_meta_exchange_gives_each_page_and_its_instagram_account() -> None:
             body = parse_qs(request.content.decode())
             token = "long" if body.get("grant_type") == ["fb_exchange_token"] else "short"
             return httpx.Response(200, json={"access_token": token, "expires_in": 3600})
-        assert request.url.path.endswith("/me/accounts")
         assert request.headers["authorization"] == "Bearer long"
+        if request.url.path.endswith("/me/adaccounts"):  # ads_read declined
+            return httpx.Response(403, json={"error": {"code": 200}})
+        assert request.url.path.endswith("/me/accounts")
         return httpx.Response(200, json={"data": [
             {"id": "p1", "name": "Acme", "access_token": "page-tok",
              "instagram_business_account": {"id": "ig1", "username": "acme"}},
@@ -127,6 +143,26 @@ def test_meta_exchange_gives_each_page_and_its_instagram_account() -> None:
     # The client secret and code travel in POST bodies, never in a URL.
     assert all("m-secret" not in str(r.url) and "code-1" not in str(r.url) for r in asked)
     assert b"m-secret" in asked[0].content
+
+
+def test_meta_exchange_gives_each_ad_account_with_the_user_token() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/oauth/access_token"):
+            body = parse_qs(request.content.decode())
+            token = "long" if body.get("grant_type") == ["fb_exchange_token"] else "short"
+            return httpx.Response(200, json={"access_token": token, "expires_in": 5184000})
+        assert request.headers["authorization"] == "Bearer long"
+        if request.url.path.endswith("/me/adaccounts"):
+            return httpx.Response(200, json={"data": [
+                {"id": "act_11", "account_id": "11", "name": "Acme Ads", "account_status": 1},
+                {"id": "act_12", "account_id": "12", "name": "Old", "account_status": 101}]})
+        return httpx.Response(200, json={"data": []})  # no Page shared: ad accounts suffice
+
+    (ad,) = _run("meta", handler)  # the closed account (status 101) is left out
+    assert (ad["account_kind"], ad["account_id"], ad["account_name"], ad["token"]) == (
+        "meta_ad_account", "act_11", "Acme Ads", "long")
+    # A long-lived user token cannot be refreshed: it expires and the user reconnects.
+    assert ad["refresh"] is None and ad["expires_at"] is not None
 
 
 def test_google_exchange_sends_the_pkce_verifier_and_finds_the_channel() -> None:
@@ -193,6 +229,22 @@ def test_store_seals_tokens_and_a_reconnect_replaces_them(engine: Engine) -> Non
     (shown,) = connections(engine, org)
     assert shown["account_name"] == "Acme" and shown["status"] == "connected"
     assert not any("token" in k or "refresh" in k for k in shown)
+
+
+def test_a_reconnect_keeps_the_conversion_event_and_asks_for_a_resync(engine: Engine) -> None:
+    org = _org(engine)
+    ad = {**_account("meta_ad_account"), "account_id": "act_11", "refresh": None}
+    (cid,) = store(engine, S, org, "meta", [ad])
+    with engine.begin() as conn:
+        conn.execute(update(SocialConnection).where(SocialConnection.id == cid).values(
+            conversion_event="offsite_conversion.fb_pixel_purchase",
+            last_synced_at=datetime.now(UTC)))  # fmt: skip
+    store(engine, S, org, "meta", [{**ad, "token": "tok-2"}])
+    (row,) = stored(engine, org)
+    assert row.conversion_event == "offsite_conversion.fb_pixel_purchase"
+    assert row.last_synced_at is None
+    (shown,) = connections(engine, org)
+    assert shown["conversion_event"] == "offsite_conversion.fb_pixel_purchase"
 
 
 def test_token_for_refreshes_near_expiry_and_marks_what_cannot_be(engine: Engine) -> None:

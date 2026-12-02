@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 import pytest
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, select, update
 from sqlalchemy.orm import Session
 
 from gtm_crawler import analysis, battlecard, compare, discovery, profile
@@ -28,11 +28,13 @@ from gtm_crawler.config import (
     SearchSettings,
     Secret,
     Settings,
+    UrlSettings,
 )
 from gtm_crawler.crawl import crawl
 from gtm_crawler.db.models import CompetitorPack, Crawl, CrawlJob, CrawlUrl, Organization, Url
 from gtm_crawler.extract import llm
 from gtm_crawler.extract.llm import PageReader
+from gtm_crawler.jobs import JobStore
 from gtm_crawler.worker import run_worker
 
 from . import test_discovery as disc
@@ -187,6 +189,29 @@ def test_a_document_upload_is_not_a_competitors_site_crawl(engine: Engine) -> No
                           status="completed", config={}, finished_at=done))  # fmt: skip
         session.commit()
     assert analysis.recent_crawl(engine, domain, 14) is None
+
+
+@pytest.mark.db
+def test_a_rival_that_could_not_be_read_is_never_the_baseline_for_changes(engine: Engine) -> None:
+    jobs = JobStore(engine)
+    site = f"https://prev-{uuid.uuid4().hex[:8]}.example/"
+    ids = []
+    for _ in range(4):  # one unfinished job per company: finish each before the next
+        job, _created = jobs.create(site, UrlSettings())
+        with engine.begin() as conn:
+            conn.execute(update(CrawlJob).where(CrawlJob.id == job.id).values(status="failed"))
+        ids.append(job.id)
+    first, second, third, current = ids
+    readable = business_facets(None, "x")
+    for job_id, pack in ((first, unread_pack()), (second, readable), (third, unread_pack())):
+        analysis.store_packs(engine, job_id, job.organization_id, [
+            {"domain": "rival.example", "name": "Rival", "class": "direct", "tier": "full",
+             "rival_organization_id": None, "pack": pack}])  # fmt: skip
+    # The last two analyses: one read the rival, the latest could not. The read one is
+    # the baseline; with only an unread one before, there is none (a first analysis).
+    got = analysis.previous_packs(engine, job.organization_id, current)
+    assert got["rival.example"][0] == readable and got["rival.example"][1]
+    assert analysis.previous_packs(engine, job.organization_id, second) == {}
 
 
 def test_ads_fact_cites_each_imported_ad_or_says_how_to_add_them() -> None:

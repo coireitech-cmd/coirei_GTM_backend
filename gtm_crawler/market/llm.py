@@ -23,12 +23,15 @@ import logging
 import math
 import re
 from collections import Counter
+from dataclasses import replace
 from typing import Any
 
 import httpx
 
-from .. import __version__
-from ..config import MarketSettings
+from .. import __version__, inference
+from ..config import LlmSettings, MarketSettings
+from ..inference import LlmContextError
+from ..inference import LlmError as LlmError  # re-exported: callers catch it from here
 from .models import Confidence, EvidenceKind, EvidenceRecord, Finding, Report, Section
 
 log = logging.getLogger(__name__)
@@ -46,10 +49,6 @@ SYSTEM = (
     "say 'The collected evidence does not answer this.' Do not compute new numbers; quote the "
     "figures as stated."
 )
-
-
-class LlmError(Exception):
-    pass
 
 
 def _tokens(text: str) -> list[str]:
@@ -113,10 +112,14 @@ class ChatModel:
     """An OpenAI-compatible ``/chat/completions`` endpoint (configured by the operator)."""
 
     def __init__(self, market: MarketSettings,
-                 transport: httpx.AsyncBaseTransport | None = None) -> None:  # fmt: skip
+                 transport: httpx.AsyncBaseTransport | None = None,
+                 llm: LlmSettings | None = None) -> None:  # fmt: skip
         if not market.llm_model:
             raise LlmError("market.llm_model is not set")
         self.market = market
+        # The gate's limits and the context guard (``llm``'s), for this endpoint's model.
+        self.gate = replace(llm or LlmSettings(), model=market.llm_model,
+                            base_url=market.llm_base_url, timeout=market.llm_timeout)  # fmt: skip
         headers = {"User-Agent": f"gtm-crawler/{__version__}"}
         if market.llm_api_key:
             headers["Authorization"] = f"Bearer {market.llm_api_key}"
@@ -132,21 +135,43 @@ class ChatModel:
             "model": self.market.llm_model, "max_tokens": max_tokens, "temperature": 0,
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
         }  # fmt: skip
+        async with inference.aguarded(self.gate, SYSTEM, user, max_tokens,
+                                      PROMPT_VERSION) as call:  # fmt: skip
+            data = await self._post(url, body, call.timeout)
+            usage = data.get("usage") or {}
+            call.prompt_tokens = usage.get("prompt_tokens")
+            call.completion_tokens = usage.get("completion_tokens")
+            if inference.truncated(call.prompt_tokens, max_tokens, self.gate):
+                raise LlmContextError(f"the server read {call.prompt_tokens} prompt tokens: "
+                                      "the prompt was cut to fit its context")  # fmt: skip
+            try:
+                answer = str(data["choices"][0]["message"]["content"] or "")
+            except (KeyError, IndexError, TypeError) as exc:
+                raise LlmError(f"unexpected response shape: {exc}") from exc
+            call.status = "answered"
+            return answer
+
+    async def _post(self, url: str, body: dict[str, Any], timeout: float
+                    ) -> dict[str, Any]:  # fmt: skip
         for attempt in range(2):
             try:
-                response = await self._client.post(url, json=body)
+                response = await self._client.post(url, json=body, timeout=timeout)
             except httpx.HTTPError as exc:
-                if attempt:
-                    raise LlmError(f"{type(exc).__name__}: {exc}") from exc
+                error, again = inference.send_error(exc)
+                if attempt or not again:
+                    raise error from exc
                 continue
-            if response.status_code in (429, 500, 502, 503, 504) and not attempt:
+            if response.status_code in inference.RETRY_STATUSES and not attempt:
                 continue
             if response.status_code != 200:
-                raise LlmError(f"HTTP {response.status_code}")  # the body may echo the prompt
+                raise inference.status_error(response.status_code)
             try:
-                return str(response.json()["choices"][0]["message"]["content"] or "")
-            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                data = response.json()
+            except ValueError as exc:
                 raise LlmError(f"unexpected response shape: {exc}") from exc
+            if not isinstance(data, dict):
+                raise LlmError("unexpected response shape: not an object")
+            return data
         raise LlmError("no answer")
 
     async def answer(self, question: str, evidence: list[EvidenceRecord]) -> tuple[str, list[str]]:

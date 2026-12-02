@@ -463,8 +463,8 @@ async def run_analysis(
             packs.append({"domain": r["domain"], "name": r["name"], "class": r["class"],
                           "tier": "full", "rival_organization_id": org, "pack": pack})  # fmt: skip
         you = await asyncio.to_thread(you_pack, engine, settings, job.organization_id)
-        parties = {await asyncio.to_thread(_own_domain, engine, job.organization_id): "you",
-                   **{r["domain"]: r["name"] for r in full + light}}  # fmt: skip
+        own_domain = await asyncio.to_thread(_own_domain, engine, job.organization_id)
+        parties = {own_domain: "you", **{r["domain"]: r["name"] for r in full + light}}
         parties.pop("", None)
         you_name = ((you.get("business") or {}).get("name") or {}).get("value")
         summary["share_of_search"] = await share_of_search(
@@ -492,7 +492,7 @@ async def run_analysis(
     summary["funnel_table"] = funnel_table(you, packs + light_rows)
     summary["marketing_table"] = marketing_table(you, packs + light_rows)
     summary["positioning_map"], summary["themes"] = await asyncio.to_thread(
-        _synthesise, settings, you, read
+        _synthesise, settings, you, read, own_domain
     )
     if summary["themes"].get("status") == "ready":
         matrix = summary["themes"]
@@ -717,12 +717,15 @@ def _own_domain(engine: Engine, organization_id: int) -> str:
 def previous_packs(engine: Engine, organization_id: int, job_id: int
                    ) -> dict[str, tuple[dict[str, Any], str]]:  # fmt: skip
     """Per competitor domain, its latest full pack from an analysis before ``job_id``
-    and that analysis's date."""
+    and that analysis's date. A pack of an unread site is no baseline (every fact would
+    look new): the one before it is used, or none."""
     p = CompetitorPack
+    read = p.pack["funnel"]["page_kinds"]["note"].astext.is_distinct_from(UNREAD)
     with engine.connect() as conn:
         rows = conn.execute(
             select(p.domain, p.pack, p.created_at)
-            .where(p.organization_id == organization_id, p.job_id < job_id, p.tier == "full")
+            .where(p.organization_id == organization_id, p.job_id < job_id, p.tier == "full",
+                   read)
             .distinct(p.domain).order_by(p.domain, p.job_id.desc())
         ).all()  # fmt: skip
     return {r.domain: (r.pack, r.created_at.date().isoformat()) for r in rows}
@@ -767,8 +770,8 @@ def _you_social(settings: Settings, you: dict[str, Any], own: dict[str, Any], no
             "notes": own["notes"]}  # fmt: skip
 
 
-def _synthesise(settings: Settings, you: dict[str, Any], read: list[dict[str, Any]]
-                ) -> tuple[dict[str, Any], dict[str, Any]]:  # fmt: skip
+def _synthesise(settings: Settings, you: dict[str, Any], read: list[dict[str, Any]],
+                own_domain: str) -> tuple[dict[str, Any], dict[str, Any]]:  # fmt: skip
     """The positioning map (a label per competitor, open angles) and the theme matrix
     (overlaps and differentiators) of the company and its read competitors."""
     if not settings.llm.model:
@@ -776,7 +779,7 @@ def _synthesise(settings: Settings, you: dict[str, Any], read: list[dict[str, An
     reader = llm.PageReader(replace(settings.llm, timeout=settings.llm.profile_timeout))
     try:
         return (positioning_map(reader, settings, you, read),
-                themes(reader, settings, you, read))  # fmt: skip
+                themes(reader, settings, you, read, own_domain or None))  # fmt: skip
     finally:
         reader.close()
 

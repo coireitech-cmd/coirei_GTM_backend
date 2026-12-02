@@ -28,12 +28,14 @@ import socket
 import sys
 import uuid
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import httpx
 from sqlalchemy import Engine
 from sqlalchemy.exc import DBAPIError
 
+from . import meta_ads
 from .config import ConfigError, Settings, load_settings, secret_values
 from .db import make_engine
 from .domain import JobState
@@ -76,6 +78,7 @@ async def run_worker(
     w = settings.worker
     versions = current_versions(settings)
     ran = 0
+    swept = -float("inf")
     log.info("worker.started", extra={"owner": owner})
     while not shutdown.is_set():
         WORKER_LAST_SEEN.set_to_current_time()
@@ -105,6 +108,12 @@ async def run_worker(
                 continue
             if once:
                 break
+            if monotonic() - swept >= meta_ads.SWEEP_SECONDS:
+                swept = monotonic()  # idle: sync connected Meta ad accounts due
+                try:
+                    await meta_ads.sweep(engine, settings, jobs, transport=transport)
+                except DBAPIError as exc:
+                    log.warning("worker.database_unavailable", extra={"error": str(exc.orig)})
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(shutdown.wait(), w.poll_seconds)
             continue
@@ -243,9 +252,9 @@ async def _process_job(
     return outcome
 
 
-# What runs on its own once a job of a kind completes (the thin chain to the strategy:
-# the user's gates are before the analysis).
-NEXT = {"analysis": "voc", "voc": "strategy"}
+# What runs on its own once a job of a kind completes (the thin chain to the strategy and
+# its reasoning: the user's gates are before the analysis).
+NEXT = {"analysis": "voc", "voc": "strategy", "strategy": "reasoning"}
 
 
 def chain(jobs: JobStore, settings: Settings, job: Any) -> Any | None:

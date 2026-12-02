@@ -34,7 +34,7 @@ from sqlalchemy.exc import IntegrityError
 
 from . import deadletter
 from .config import UrlSettings
-from .db.models import ACTIVE_JOB_STATUSES, CrawlEvent, CrawlJob
+from .db.models import ACTIVE_JOB_STATUSES, CrawlEvent, CrawlJob, Organization
 from .db.store import ensure_organization
 from .domain import FINAL_JOB_STATES, IllegalTransition, JobState, can_move
 from .metrics import JOB_LEASES_EXPIRED
@@ -355,3 +355,14 @@ class JobStore:
                 self._move(conn, row, JobState.QUEUED, event="released", actor=owner,
                            reason=reason, lease_owner=None, lease_expires_at=None,
                            attempts=CrawlJob.attempts - 1)  # fmt: skip
+
+
+def company_root(engine: Engine, organization_id: int) -> str:
+    """The URL the company's jobs are queued under: its latest job's, else its domain."""
+    with engine.connect() as conn:
+        return conn.execute(
+            select(CrawlJob.root_url).where(CrawlJob.organization_id == organization_id)
+            .order_by(CrawlJob.id.desc()).limit(1)
+        ).scalar() or "https://{}/".format(conn.execute(
+            select(Organization.registrable_domain).where(Organization.id == organization_id)
+        ).scalar())  # fmt: skip

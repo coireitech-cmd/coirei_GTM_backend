@@ -578,3 +578,65 @@ def test_collect_takes_api_and_imported_posts_first_and_skips_their_search() -> 
     assert [(p["channel"], p["text"]) for p in social] == [
         ("LinkedIn", "imported"), ("Instagram", "from the API")]
     assert all("instagram.com" not in asked[1] for asked in search.asked)
+
+
+def test_a_catalogue_or_investor_feed_is_not_the_blog() -> None:
+    def link(href: str) -> list[Any]:
+        return [site_page("/", "", head=f'<link rel="alternate" type="application/rss+xml" '
+                                        f'href="{href}">')]  # fmt: skip
+
+    for bad in ("https://investors.nike.com/news-events/press-releases/rss",
+                "https://ir.rival.example/rss", "/investor-relations/feed",
+                "/collections/all-products.atom", "/products.atom"):
+        assert feed_url(link(bad)) is None, bad
+    assert feed_url(link("/blog/feed")) == f"{SITE}/blog/feed"
+
+
+def test_campaigns_come_only_from_the_last_90_days() -> None:
+    def post(day: str, n: int) -> dict[str, Any]:
+        return {"channel": "Blog", "url": f"{SITE}/p{n}", "title": f"Post {n}", "published": day,
+                "text": "#rothys"}  # fmt: skip
+
+    old = [post("2025-01-17", 1), post("2025-01-20", 2)]
+    assert marketing(old, {}, [], NOW)["campaigns"]["status"] == "unavailable"
+    fresh = [post("2026-10-17", 3), post("2026-10-20", 4)]
+    got = marketing(old + fresh, {}, [], NOW)["campaigns"]["value"]
+    assert [(c["name"], c["items"]) for c in got] == [("#rothys", 2)]
+    assert got[0]["from"] == "2026-10-17"
+
+
+def test_buyer_queries_use_the_first_item_of_a_category_list() -> None:
+    def q(category: str, you: dict[str, Any] | None = None) -> list[str]:
+        return buyer_queries([{"name": "X", "pack": {"business": {"category": _f(category)}}}],
+                             10, you)[1:]  # fmt: skip
+
+    brand = {"business": {"customer_type": _f("b2c"), "delivery": _f("online")}}
+    assert q("Athletic footwear, apparel, equipment, and accessories", brand) \
+        == ["best athletic footwear"]  # fmt: skip
+    assert q("Fashion & lifestyle", brand) == ["best fashion"]
+    assert q("CRM software; sales tools") == ["best CRM software"]
+    assert q(" , ") == []
+
+
+GROUP = "group discount (student, military, nonprofit or startup)"
+
+
+def test_offers_are_read_from_the_words_that_announce_them() -> None:
+    def kinds(text: str) -> list[str]:
+        return offers_in(_post("Web", "", "2026-11-10", text))
+
+    # A second-pair saving is not an annual plan; a billing period next to one is.
+    assert kinds("Add a second pair in any color and save 20%") == []
+    assert kinds("Mix & match, save 20% on your second pair") == ["bundle or multi-buy"]
+    assert kinds("Monthly Annual ∙ Save 10%") == ["annual or volume discount"]
+    assert kinds("Yearly SAVE 18%") == ["annual or volume discount"]
+    # A footer link to a student discount is not a startup or nonprofit programme.
+    assert kinds("Shipping and Delivery Returns Student Discount Terms") == [GROUP]
+    assert kinds("Military discount for veterans") == [GROUP]
+    # "first Order" in a contract is not a first-order discount; a welcome saving is.
+    assert kinds("as set forth in Customer's first Order, and continuing for the billing "
+                 "period Customer selects") == []
+    assert kinds("Join & save 10% on your first order.") == ["first-order discount"]
+    # Telling customers to offer free shipping is not offering it.
+    assert kinds("Always offer free shipping over $75. Sign off as the team.") == []
+    assert kinds("You've qualified for free shipping!") == ["free shipping"]

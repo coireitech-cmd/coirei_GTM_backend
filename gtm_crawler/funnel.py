@@ -16,7 +16,8 @@ from lxml import html as lxml_html
 
 from .pack import SitePage, cite, fact, unavailable
 
-__all__ = ["SitePage", "forms", "funnel", "homepage", "page_kind", "trust_signals"]
+__all__ = ["SitePage", "forms", "funnel", "homepage", "page_kind", "trust_signals", "url_label",
+           "vs_sides"]  # fmt: skip
 
 PAGE_KINDS = ("home", "product", "pricing", "landing", "contact", "demo", "signup",
               "resources", "case_study", "comparison", "blog")  # fmt: skip
@@ -33,6 +34,11 @@ _KIND_PATTERNS = [
     ("landing", r"/lp/|/landing|/go/"),
     ("product", r"/products?(?:/|$)|/features?|/platform|/solutions?"),
 ]  # fmt: skip
+_VS = re.compile(r"-vs-|^vs-|-vs$")
+# Words around a rival's name in a comparison page's address.
+_FILLER = frozenset("best top alternative alternatives to for compare comparison comparisons "
+                    "review reviews vs versus and the of in gtm teams team tools tool software "
+                    "competitors competitor cheaper free guide".split())  # fmt: skip
 _CTA = re.compile(r"\b(start|try|get started|book|request|schedule|sign ?up|join|buy|"
                   r"subscribe|download|contact|talk to|demo|trial)\b", re.I)  # fmt: skip
 _TRIAL = re.compile(r"free trial|try (?:it )?(?:for )?free|start (?:your )?free|\btrial\b", re.I)
@@ -66,15 +72,33 @@ _SECTION_KINDS = [
 MAX_SECTIONS = 15
 
 
+def url_label(url: str) -> str:
+    """The first label of a URL's site: "rival" for https://www.rival.example/x."""
+    return (urlsplit(url).hostname or "").removeprefix("www.").split(".")[0]
+
+
+def vs_sides(path: str, own: str) -> list[list[str]] | None:
+    """The names either side of "vs" in a page's address, fillers dropped ("rival-vs-
+    hubspot" -> [["rival"], ["hubspot"]]); None when ``own`` (the site's own name) is on
+    neither side: "crm-vs-erp" explains two ideas, it does not compare a rival."""
+    last = path.rstrip("/").rsplit("/", 1)[-1]
+    # "best-clay-alternative-for-gtm-teams-2026" -> "clay"
+    sides = [[w for w in side.split("-") if w and w not in _FILLER and not w.isdigit()]
+             for side in _VS.split(last)]  # fmt: skip
+    return None if len(sides) > 1 and not any(own in words for words in sides) else sides
+
+
 def page_kind(url: str, title: str | None) -> str | None:
     """What a page of the site is for, from its URL path (else its title); None if
     nothing says."""
     parts = urlsplit(url)
     if parts.path in ("", "/"):
         return "home"
+    own = url_label(url)
     for text in (parts.path.lower(), (title or "").lower().replace(" ", "-")):
         for kind, pattern in _KIND_PATTERNS:
-            if re.search(pattern, text):
+            if re.search(pattern, text) and not (kind == "comparison"
+                                                 and vs_sides(text, own) is None):
                 return kind
     return None
 

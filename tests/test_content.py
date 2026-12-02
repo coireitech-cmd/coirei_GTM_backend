@@ -164,3 +164,14 @@ def test_distribution_records_a_public_newsletter_archive() -> None:
                           '<a href="https://rival.substack.com/">letters</a>')  # fmt: skip
     got = content([home], [], NOW)["distribution"]
     assert "newsletter archive" in got["value"]
+
+
+def test_a_vs_page_between_two_ideas_is_not_a_competitor_comparison() -> None:
+    junk = ["crm-vs-erp", "machine-learning-vs-deep-learning", "aeo-grader-vs-otterly",
+            "brand-vs-performance-marketing", "certificate-vs-practical-skills-it-jobs"]
+    sitemap = [(f"{SITE}/blog/{slug}", None) for slug in junk]
+    sitemap += [(f"{SITE}/rival-vs-salesforce", None),
+                (f"{SITE}/blog/rival-crm-vs-zoho-vs-an-endless-list-of-others", None)]
+    text = content([], sitemap, NOW)["seo_summary"]["value"]
+    assert "2 comparison pages (vs Salesforce, Zoho)" in text
+    assert "erp" not in text.lower() and "otterly" not in text.lower()

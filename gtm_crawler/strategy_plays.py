@@ -4,7 +4,6 @@ facts; the model's text is kept only when every check passes."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from typing import Any
@@ -34,6 +33,7 @@ from .strategy import (
     _unavailable,
     _unquote,
     _user,
+    cache_key,
     numbers,
     validate,
 )
@@ -418,7 +418,7 @@ def write_plan(reader: PageReader | None, engine: Engine, facts: list[Fact],
 
     def ask(system: str, user: str, lists: tuple[str, ...]) -> tuple[str, Any, bool]:
         """The prompt's cache key, the answer, and whether it came from the cache."""
-        key = hashlib.sha256((system + user).encode()).hexdigest()
+        key = cache_key(reader, system, user)
         hit = _cached(engine, key)
         if hit is not None:
             return key, hit, True

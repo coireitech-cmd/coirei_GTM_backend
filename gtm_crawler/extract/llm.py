@@ -27,6 +27,7 @@ answer is parsed as data and checked against fixed vocabularies.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import re
@@ -40,11 +41,13 @@ import httpx
 from sqlalchemy import Engine, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from .. import __version__
+from .. import __version__, inference
 from ..config import LlmSettings, Settings
 from ..db.evidence import EvidenceError, ObservationDraft, check_draft
 from ..db.models import Crawl, Fetch, LlmPageResult, Organization, Page, Url
 from ..evidence import find_quote
+from ..inference import LlmContextError
+from ..inference import LlmError as LlmError  # re-exported: callers catch it from here
 from ..parse import ParsedPage
 from ..urls import registrable_domain, url_host
 from .common import Context, draft
@@ -91,8 +94,8 @@ fact; an offering's or founder's quote contains the name. No fact without such a
 Never guess."""
 
 
-class LlmError(Exception):
-    pass
+# A workflow's check of an answer: (validated output, valid, items dropped).
+Check = Callable[[str], tuple[Any, bool, int]]
 
 
 class PageReader:
@@ -115,9 +118,13 @@ class PageReader:
         return parse_answer(self.complete(SYSTEM, user, self.s.max_tokens))
 
     def complete(self, system: str, user: str, max_tokens: int,
-                 reasoning_effort: str | None = None) -> str:  # fmt: skip
+                 reasoning_effort: str | None = None, *, prompt_version: str | None = None,
+                 key: str | None = None, check: Check | None = None) -> str:  # fmt: skip
         """The model's JSON answer to ``user`` under ``system``, as text.
-        ``reasoning_effort`` overrides the setting (a thinking model reasons first)."""
+        ``reasoning_effort`` overrides the setting (a thinking model reasons first).
+        A workflow passes its cache ``key`` and a ``check`` of the answer: its validated
+        output, whether it is valid and how many items it dropped are logged with the call
+        (``inference_call``, the workflow's cache)."""
         url = self.s.base_url.rstrip("/") + "/chat/completions"
         body: dict[str, Any] = {
             "model": self.s.model, "temperature": 0, "max_tokens": max_tokens,
@@ -131,21 +138,48 @@ class PageReader:
             # Greedy decoding makes a thinking model (Qwen3) repeat itself until the
             # token budget is gone; its makers recommend these for thinking mode.
             body.update(temperature=0.6, top_p=0.95)
+        with inference.guarded(self.s, system, user, max_tokens, prompt_version,
+                               key) as call:  # fmt: skip
+            data = self._post(url, body, call.timeout)
+            usage = data.get("usage") or {}
+            call.prompt_tokens = usage.get("prompt_tokens")
+            call.completion_tokens = usage.get("completion_tokens")
+            if inference.truncated(call.prompt_tokens, max_tokens, self.s):
+                raise LlmContextError(f"the server read {call.prompt_tokens} prompt tokens: "
+                                      "the prompt was cut to fit its context")  # fmt: skip
+            try:
+                answer = str(data["choices"][0]["message"]["content"] or "")
+            except (KeyError, IndexError, TypeError) as exc:
+                raise LlmError(f"unexpected response shape: {exc}") from exc
+            call.status = "answered"
+            if check is not None:
+                output, valid, call.dropped = check(answer)
+                call.output, call.status = output, "valid" if valid else "invalid"
+                if not valid:  # logged "invalid" by the gate, with what was dropped
+                    raise inference.LlmInvalidOutput("the answer failed its checks")
+            return answer
+
+    def _post(self, url: str, body: dict[str, Any], timeout: float
+              ) -> dict[str, Any]:  # fmt: skip
         for attempt in range(2):
             try:
-                response = self._client.post(url, json=body)
+                response = self._client.post(url, json=body, timeout=timeout)
             except httpx.HTTPError as exc:
-                if attempt:
-                    raise LlmError(f"{type(exc).__name__}: {exc}") from exc
+                error, again = inference.send_error(exc)
+                if attempt or not again:
+                    raise error from exc
                 continue
-            if response.status_code in (429, 500, 502, 503, 504) and not attempt:
+            if response.status_code in inference.RETRY_STATUSES and not attempt:
                 continue
             if response.status_code != 200:
-                raise LlmError(f"HTTP {response.status_code}")  # the body may echo the page
+                raise inference.status_error(response.status_code)
             try:
-                return str(response.json()["choices"][0]["message"]["content"] or "")
-            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                data = response.json()
+            except ValueError as exc:
                 raise LlmError(f"unexpected response shape: {exc}") from exc
+            if not isinstance(data, dict):
+                raise LlmError("unexpected response shape: not an object")
+            return data
         raise LlmError("no answer")
 
 
@@ -239,8 +273,9 @@ def read_crawl(
             failures = 0
 
     try:
+        ctx = contextvars.copy_context()  # the job a call is logged under (inference.bind)
         with ThreadPoolExecutor(s.concurrency) as pool:
-            list(pool.map(one, todo[: s.max_pages]))
+            list(pool.map(lambda row: ctx.copy().run(one, row), todo[: s.max_pages]))
     finally:
         reader.close()
     log.info("llm.crawl_read", extra={"crawl_id": crawl_id, **stats})

@@ -72,7 +72,8 @@ def test_offers_read_selling_pages_not_articles() -> None:
         site_page("/blog/promo-codes", "<p>Use promo code SAVE10 at other shops.</p>"),
     ]  # fmt: skip
     got = offers(site)
-    assert got["value"] == ["annual or volume discount", "startup, nonprofit or education discount"]
+    assert got["value"] == ["annual or volume discount",
+                            "group discount (student, military, nonprofit or startup)"]
     assert all(c["url"] == f"{SITE}/pricing" for c in got["citations"])
     assert "promo code" not in got["value"]
 

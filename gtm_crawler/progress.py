@@ -3,7 +3,7 @@ latest job of each kind (the thin chain keeps no state of its own).
 
 Two steps are the user's: confirming the profile (then starting discovery) and
 approving competitors (then starting the analysis). After the analysis the worker
-queues the voice of customer and then the strategy on its own (``worker.chain``).
+queues the voice of customer, the strategy and its reasoning on its own (``worker.chain``).
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from .analysis import approved_count
 from .db.models import CrawlJob
 
 STEPS = ("crawl", "confirm_profile", "discovery", "approve_competitors", "analysis", "voc",
-         "strategy")  # fmt: skip
+         "strategy", "reasoning")  # fmt: skip
 GATES = {
     "confirm_profile": "confirm the business profile, then start discovery "
                        "(POST /v1/companies/{id}/competitors/discover)",
@@ -27,8 +27,9 @@ START = {
     "crawl": "enter the company's URL (POST /v1/crawls)",
     "voc": "start VoC (POST /v1/companies/{id}/voice)",
     "strategy": "regenerate strategy (POST /v1/companies/{id}/strategy)",
+    "reasoning": "run the reasoning (POST /v1/companies/{id}/reasoning)",
 }
-KINDS = ("crawl", "discovery", "analysis", "voc", "strategy")  # the steps that are jobs
+KINDS = ("crawl", "discovery", "analysis", "voc", "strategy", "reasoning")  # steps that are jobs
 Latest = dict[str, tuple[int, str] | None]
 
 
@@ -53,7 +54,7 @@ def steps_of(latest: Latest, approved: int) -> list[dict[str, Any]]:
     ``latest`` holds the latest (job id, status) of each kind; ``crawl`` is the latest
     crawl or refresh. A step whose job is older than the step it follows has not run
     for what is there now: not started."""
-    crawl, disc, ana, voc, strat = (latest.get(k) for k in KINDS)
+    crawl, disc, ana, voc, strat, why = (latest.get(k) for k in KINDS)
     out: dict[str, tuple[str, tuple[int, str] | None]] = {"crawl": (_state(crawl), crawl)}
     newer = disc is not None and _id(disc) > _id(crawl)
     confirm = "not_started" if out["crawl"][0] != "done" else ("done" if newer else
@@ -70,6 +71,8 @@ def steps_of(latest: Latest, approved: int) -> list[dict[str, Any]]:
     out["voc"] = (_state(voc) if ready and _id(voc) > _id(ana) else "not_started", voc)
     after = _id(voc) if out["voc"][0] == "done" else _id(ana)
     out["strategy"] = (_state(strat) if ready and _id(strat) > after else "not_started", strat)
+    planned = out["strategy"][0] == "done"
+    out["reasoning"] = (_state(why) if planned and _id(why) > _id(strat) else "not_started", why)
     steps = []
     for k in STEPS:
         state, job = out[k]

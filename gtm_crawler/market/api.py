@@ -159,7 +159,7 @@ def add_market_routes(app: FastAPI, settings: Settings, engine: Engine,
             "answer": None,
         }  # fmt: skip
         if settings.market.llm_model and hits:
-            model = ChatModel(settings.market)
+            model = ChatModel(settings.market, llm=settings.llm)
             try:
                 text, cited = await model.answer(body.question, [e for e, _ in hits])
                 out["answer"] = {

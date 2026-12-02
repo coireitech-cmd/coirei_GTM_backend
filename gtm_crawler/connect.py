@@ -1,6 +1,7 @@
 """Users connecting their own social accounts (spec F, approved 2026-11-19): OAuth 2.0
 authorization code with Meta (Instagram professional accounts and Facebook Pages),
-Google (YouTube channels) and LinkedIn (company pages), read-only scopes.
+Google (YouTube channels) and LinkedIn (company pages), read-only scopes. Meta also
+gives the user's ad accounts (``ads_read``), read by meta_ads.py.
 
 The frontend asks ``POST /v1/companies/{id}/integrations/{provider}/start`` (guarded)
 for the provider's consent URL and sends the browser there; the provider sends it back
@@ -39,6 +40,8 @@ from .db.models import SocialConnection
 log = logging.getLogger(__name__)
 
 STATE_SECONDS = 600
+# Meta ad account statuses not worth reading (closed).
+CLOSED_AD_ACCOUNT = 101
 # Refresh a token this close to its expiry.
 REFRESH_MARGIN = timedelta(minutes=5)
 
@@ -62,7 +65,7 @@ def providers(s: IntegrationsSettings) -> dict[str, Provider]:
             "meta", f"https://www.facebook.com/{v}/dialog/oauth",
             f"https://graph.facebook.com/{v}/oauth/access_token",
             ("instagram_basic", "instagram_manage_insights", "pages_show_list",
-             "pages_read_engagement", "read_insights", "business_management"),
+             "pages_read_engagement", "read_insights", "business_management", "ads_read"),
             scope_sep=","),
         "google": Provider(
             "google", "https://accounts.google.com/o/oauth2/v2/auth",
@@ -172,6 +175,9 @@ def authorize_url(s: IntegrationsSettings, organization_id: int, provider: str) 
     params = {"client_id": _client(s, provider)[0], "redirect_uri": callback_url(s, provider),
               "response_type": "code", "scope": p.scope_sep.join(p.scopes), "state": state,
               **p.extra}  # fmt: skip
+    if provider == "meta" and s.meta_config_id:  # Facebook Login for Business
+        del params["scope"]
+        params.update(config_id=s.meta_config_id, override_default_response_type="true")
     if p.pkce:
         nonce = read_state(s, state, provider)["n"]
         params["code_challenge"] = _b64(hashlib.sha256(_verifier(s, nonce).encode()).digest())
@@ -208,6 +214,26 @@ async def _get(client: httpx.AsyncClient, url: str, token: str,
     if got.status_code != 200:
         raise IntegrationError("account_lookup_failed", f"{url} answered {got.status_code}")
     return got.json()
+
+
+async def _ad_accounts(s: IntegrationsSettings, client: httpx.AsyncClient,
+                       long: dict[str, Any], scopes: list[str]
+                       ) -> list[dict[str, Any]]:  # fmt: skip
+    """The user's Meta ad accounts (not closed), each read with the long-lived user
+    token; none when the user declined ``ads_read``."""
+    try:
+        got = await _get(client, f"https://graph.facebook.com/{s.graph_version}/me/adaccounts",
+                         long["access_token"], {"fields": "account_id,name,account_status",
+                                                "limit": "100"})  # fmt: skip
+    except (IntegrationError, httpx.HTTPError, ValueError):
+        return []
+    expires = _expiry(long.get("expires_in"))
+    return [{"account_kind": "meta_ad_account", "account_id": str(a["id"]),
+             "account_name": a.get("name") or str(a["id"]), "token": long["access_token"],
+             "refresh": None, "expires_at": expires, "scopes": scopes}
+            for a in (got or {}).get("data") or []
+            if isinstance(a, dict) and str(a.get("id", "")).startswith("act_")
+            and a.get("account_status") != CLOSED_AD_ACCOUNT]  # fmt: skip
 
 
 def linkedin_headers(s: IntegrationsSettings) -> dict[str, str]:
@@ -249,9 +275,10 @@ async def exchange(s: IntegrationsSettings, provider: str, code: str, nonce: str
                             "account_name": f"@{ig.get('username') or ig['id']}",
                             "token": page["access_token"], "refresh": None,
                             "expires_at": None, "scopes": scopes})  # fmt: skip
+        out += await _ad_accounts(s, client, long, scopes)
         if not out:
-            raise IntegrationError("no_accounts", "no Facebook Page or Instagram professional "
-                                                  "account was shared")  # fmt: skip
+            raise IntegrationError("no_accounts", "no Facebook Page, Instagram professional "
+                                                  "account or ad account was shared")  # fmt: skip
         return out
     token = got["access_token"]
     common = {"token": token, "refresh": got.get("refresh_token"),
@@ -290,7 +317,8 @@ async def exchange(s: IntegrationsSettings, provider: str, code: str, nonce: str
 
 def store(engine: Engine, s: IntegrationsSettings, organization_id: int, provider: str,
           accounts: list[dict[str, Any]]) -> list[int]:  # fmt: skip
-    """Keep each account's connection (a reconnect replaces its token)."""
+    """Keep each account's connection (a reconnect replaces its token, keeps the chosen
+    conversion event and asks for a fresh ad sync)."""
     ids = []
     now = datetime.now(UTC)
     with engine.begin() as conn:
@@ -300,7 +328,8 @@ def store(engine: Engine, s: IntegrationsSettings, organization_id: int, provide
                       "account_name": a["account_name"][:200], "scopes": a["scopes"],
                       "token_enc": seal(s, a["token"]),
                       "refresh_enc": seal(s, a["refresh"]) if a.get("refresh") else None,
-                      "expires_at": a["expires_at"], "status": "connected", "updated_at": now}
+                      "expires_at": a["expires_at"], "status": "connected", "updated_at": now,
+                      "last_synced_at": None}
             stmt = pg_insert(SocialConnection).values(**values)
             ids.append(conn.execute(stmt.on_conflict_do_update(
                 index_elements=["organization_id", "account_kind", "account_id"],
@@ -311,7 +340,8 @@ def store(engine: Engine, s: IntegrationsSettings, organization_id: int, provide
 
 
 PUBLIC_COLUMNS = ("id", "provider", "account_kind", "account_id", "account_name", "scopes",
-                  "status", "expires_at", "created_at", "updated_at")  # fmt: skip
+                  "status", "expires_at", "conversion_event", "last_synced_at", "created_at",
+                  "updated_at")  # fmt: skip
 
 
 def connections(engine: Engine, organization_id: int) -> list[dict[str, Any]]:

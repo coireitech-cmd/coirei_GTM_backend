@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from .funnel import forms, page_kind
+from .funnel import forms, page_kind, url_label, vs_sides
 from .identity import external_id
 from .pack import SitePage, cite, fact, unavailable
 from .parse.structured import structured_urls
@@ -161,18 +161,9 @@ def content(site: list[SitePage], sitemap: list[tuple[str, datetime | None]],
 
 
 _COMPARES = re.compile(r"(?:^|[/-])vs(?:[/-]|$)|alternative|compare")
-_VS = re.compile(r"-vs-|^vs-|-vs$")
-# Words around a rival's name in a comparison page's address.
-_FILLER = frozenset("best top alternative alternatives to for compare comparison comparisons "
-                    "review reviews vs versus and the of in gtm teams team tools tool software "
-                    "competitors competitor cheaper free guide".split())  # fmt: skip
 _USE_CASE = re.compile(r"/use-cases?/|/for-[a-z]|/industr(?:y|ies)/|/solutions/")
 MAX_NAMED = 4
-
-
-def url_label(url: str) -> str:
-    """The first label of a URL's site: "rival" for https://www.rival.example/x."""
-    return (urlsplit(url).hostname or "").removeprefix("www.").split(".")[0]
+MAX_NAME_WORDS = 2  # a rival's name; longer is a sentence cut from an address
 
 
 def _plural(n: int, word: str) -> str:
@@ -190,14 +181,14 @@ def _seo_summary(seo: list[str], by_type: Counter[str], recent: int | None,
         path = urlsplit(u).path.lower()
         if not _COMPARES.search(path):
             continue
-        comparisons += 1
         # "/rival-vs-hubspot", "/vs/apollo", "/clay-alternative": the names either side.
-        last = path.rstrip("/").rsplit("/", 1)[-1]
-        for side in _VS.split(last):
-            # "best-clay-alternative-for-gtm-teams-2026" -> "clay"
-            words = [w for w in side.split("-") if w and w not in _FILLER and not w.isdigit()]
+        sides = vs_sides(path, own)
+        if sides is None:
+            continue  # "crm-vs-erp": two ideas explained, not a rival compared
+        comparisons += 1
+        for words in sides:
             name = " ".join(words).title()
-            if name and " ".join(words) != own and name not in named:
+            if name and own not in words and len(words) <= MAX_NAME_WORDS and name not in named:
                 named.append(name)
     use_cases = sum(bool(_USE_CASE.search(urlsplit(u).path.lower())) for u in seo)
     sentences = []

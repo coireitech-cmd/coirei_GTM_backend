@@ -177,6 +177,15 @@ def test_nothing_connected_is_said(engine: Engine) -> None:
     assert got["items"] == [] and "no social account connected" in got["private"]["note"]
 
 
+def test_an_ad_account_is_not_a_social_account(engine: Engine) -> None:
+    def never(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("ad accounts are read by meta_ads.py")
+
+    org = _org(engine, ("meta", "meta_ad_account", {"id": "act_11"}))
+    got = _read(engine, org, never)
+    assert got["items"] == [] and "no social account connected" in got["private"]["note"]
+
+
 def test_own_youtube_public_stats_and_analytics(engine: Engine) -> None:
     org = _org(engine, ("google", "youtube", {"id": "UC1"}))
 

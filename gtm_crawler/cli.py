@@ -28,6 +28,7 @@ from typing import Any
 
 from sqlalchemy import Engine, select
 
+from . import inference
 from .backup import verify
 from .config import ConfigError, Settings, load_settings, secret_values
 from .db import make_engine
@@ -123,7 +124,7 @@ def prune(engine: Engine, settings: Settings) -> dict[str, Any]:
     stored market reports cite counts as evidence too, and so do stored ad captures
     and their screenshots. Customer reviews (voice_item) go after voc.retention_days
     (YouTube and Google ones after voc.short_retention_days), and the cached tags quoting
-    them after voc.short_retention_days."""
+    them after voc.short_retention_days. The model call log after 90 days."""
     store = make_rawstore(settings.rawstore)
     keep = EvidenceStore(engine, store, settings.sources).evidence_raw_digests()
     keep |= MarketStore(engine).cited_digests()
@@ -133,9 +134,10 @@ def prune(engine: Engine, settings: Settings) -> dict[str, Any]:
     CrawlStore(engine).mark_pruned(removed)
     voice = prune_items(engine, settings.voc.retention_days, settings.voc.short_retention_days)
     tags = prune_tags(engine, settings.voc.short_retention_days)
+    calls = inference.prune_calls(engine)
     return {"status": "completed", "removed": len(removed), "kept": len(keep),
             "older_than_days": days, "voice_removed": voice,
-            "voice_tags_removed": tags}  # fmt: skip
+            "voice_tags_removed": tags, "inference_calls_removed": calls}  # fmt: skip
 
 
 def _reextract(engine: Engine, settings: Settings, crawl_id: int) -> dict[str, Any]:

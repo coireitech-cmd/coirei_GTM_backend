@@ -38,7 +38,7 @@ import httpx
 from sqlalchemy import Engine, func, select
 from sqlalchemy.exc import DBAPIError
 
-from . import cost
+from . import cost, inference
 from .assess import assess_organization, field_gaps, field_values
 from .config import Settings
 from .crawl import crawl
@@ -124,7 +124,8 @@ class JobUnavailable(Exception):
 def job_result(out: dict[str, Any]) -> dict[str, Any]:
     """What is kept on the job row: everything but bulky per-crawl statistics."""
     keep = ("crawl_id", "organization_id", "status", "job_status", "extraction", "assessment",
-            "cost", "quality", "discovery", "analysis", "voice", "strategy")  # fmt: skip
+            "cost", "quality", "discovery", "analysis", "voice", "strategy",
+            "reasoning")  # fmt: skip
     competitors = [{k: v for k, v in c.items() if k not in ("extraction",)}
                    for c in out.get("competitors", [])]  # fmt: skip
     return {**{k: out[k] for k in keep if k in out}, "competitors": competitors}
@@ -148,9 +149,12 @@ async def run_job(
     run_id = uuid.uuid4().hex[:12]
     with cost.metered() as db_seconds:
         try:
-            out = await _run_job(engine, settings, job, owner=owner, stop=stop,
-                                 transport=transport,
-                                 search_transport=search_transport)  # fmt: skip
+            # Every model call of the job is logged under it (inference_call).
+            with inference.bind(engine, job.organization_id, job.id,
+                                getattr(job, "kind", "crawl")):  # fmt: skip
+                out = await _run_job(engine, settings, job, owner=owner, stop=stop,
+                                     transport=transport,
+                                     search_transport=search_transport)  # fmt: skip
         except DBAPIError:
             raise  # the database is gone: nothing can be recorded now
         except Exception:
@@ -204,6 +208,10 @@ async def _run_job(
 
         return await run_strategy(engine, settings, job, owner, stage, stop, transport,
                                   search_transport)  # fmt: skip
+    if getattr(job, "kind", "crawl") == "reasoning":
+        from .reasoning import run_reasoning
+
+        return await run_reasoning(engine, settings, job, owner, stage, stop)
     first_party: dict[str, Any] = {}
 
     def gaps(crawl_id: int, organization_id: int) -> set[str]:

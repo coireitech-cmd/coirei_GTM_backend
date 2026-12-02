@@ -20,6 +20,7 @@ import httpx
 from sqlalchemy import Engine, delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from . import inference
 from .analysis import (
     NO_MODEL,
     _latest,
@@ -104,8 +105,8 @@ def aspect_list(you: dict[str, Any]) -> dict[str, str]:
     return CONSUMER_ASPECTS if theme_list(you) is CONSUMER_THEMES else BUSINESS_ASPECTS
 
 
-def _key(text: str, aspects: dict[str, str]) -> str:
-    return hashlib.sha256(f"{text_hash(text)}|{','.join(aspects)}".encode()).hexdigest()
+def _key(text: str, aspects: dict[str, str], model: str = "") -> str:
+    return hashlib.sha256(f"{text_hash(text)}|{','.join(aspects)}|{model}".encode()).hexdigest()
 
 
 def _cached(engine: Engine, keys: list[str]) -> dict[str, dict[str, Any]]:
@@ -191,7 +192,8 @@ def tag(reader: PageReader, engine: Engine, items: list[Item], aspects: dict[str
     for it in items:
         unique.setdefault(text_hash(it["text"]), it)
     chosen = list(unique.items())[:max_tagged]
-    keys = {h: _key(it["text"], aspects) for h, it in chosen}
+    model = inference.model_tag(reader.s)  # another model or build: asked again
+    keys = {h: _key(it["text"], aspects, model) for h, it in chosen}
     known = _cached(engine, list(keys.values()))
     out = {h: known[keys[h]] for h, _ in chosen if keys[h] in known}
     todo = [(h, it) for h, it in chosen if h not in out]

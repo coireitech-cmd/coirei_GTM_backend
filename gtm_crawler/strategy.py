@@ -26,6 +26,7 @@ from typing import Any
 from sqlalchemy import Engine, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from . import inference
 from .analysis import NO_MODEL, _latest, _rival, _rows, analysis_view, you_pack
 from .business_profile import build_business_profile
 from .config import LlmSettings, Settings
@@ -41,6 +42,7 @@ from .voc import _THINK, voice_view
 Fact = dict[str, Any]
 
 PROMPT_VERSION = "strategy-4"
+# The cache's namespace in llm_page_result; the key holds the real model and its build.
 _CACHE_MODEL = "strategy"
 NO_VOICE = "no completed voice-of-customer job: buyer pains are not used"
 MODEL_DOWN = "the model was unavailable"
@@ -219,6 +221,11 @@ def _user(facts: list[Fact]) -> str:
     return "Facts:\n" + "\n".join(lines)
 
 
+def cache_key(reader: PageReader, system: str, user: str) -> str:
+    """A prompt's cache key, for the model (and build) that answers it."""
+    return hashlib.sha256((inference.model_tag(reader.s) + system + user).encode()).hexdigest()
+
+
 def _cached(engine: Engine, key: str) -> Any:
     r = LlmPageResult
     with engine.connect() as conn:
@@ -269,7 +276,7 @@ def write_part(reader: PageReader | None, engine: Engine, part: str, facts: list
     if reader is None:
         return _unavailable(NO_MODEL)
     system, user = _system(part), _user(facts)
-    key = hashlib.sha256((system + user).encode()).hexdigest()
+    key = cache_key(reader, system, user)
     answer = cached = _cached(engine, key)
     if answer is None:
         try:
@@ -379,6 +386,7 @@ async def run_strategy(
     analysed, voiced = (inputs["analysis"]["analysed_by_job"],
                         voice["voiced_by_job"] if voice is not None else None)  # fmt: skip
     out["strategy"] = {
+        "model": inference.model_tag(settings.llm) if settings.llm.model else None,
         "assumed": got["assumed"], "unconfirmed": got["unconfirmed"],
         "inputs": {"analysed_by_job": analysed, "voiced_by_job": voiced,
                    "voice_note": voice_note(analysed, voiced)},

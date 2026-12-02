@@ -10,13 +10,16 @@ company claims, its differentiator; one a single competitor claims, that competi
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any
+from urllib.parse import urlsplit
 
 from .battlecard import CITES_PER_FACT, MAX_LINE_CHARS, _text
 from .config import Settings
 from .extract.llm import LlmError, PageReader
 from .pack import fact, unavailable
 from .profile import _S, _json, _tag, clean, lift
+from .urls import registrable_domain
 
 YOU = "you"
 # The facts a party positions itself with; ads when imported, for consistency.
@@ -92,24 +95,37 @@ NO_SOCIAL = "no social post was tagged with a theme"
 NO_ADS = "no ads imported to compare with its site"
 
 
-def _lines(who: str, pack: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    """One line per cited positioning fact of a party, with the citation it rests on."""
-    out = []
+def _site(url: Any) -> str:
+    return registrable_domain(urlsplit(url).hostname or "") if isinstance(url, str) else ""
+
+
+def _lines(who: str, pack: dict[str, Any], domain: str | None = None
+           ) -> list[tuple[str, dict[str, Any]]]:  # fmt: skip
+    """One line per cited positioning fact of a party, with the citation it rests on.
+    Themes are how one company positions itself, so a fact resting on another site (a
+    revenue database, a directory) is left out; its ads are its own wherever they are
+    shown. ``domain``: its own site, else the one most of its facts rest on."""
+    found = []
     for facet, key in THEME_FACTS:
         f = (pack.get(facet) or {}).get(key)
-        if not isinstance(f, dict) or f.get("status") not in ("found", "inferred"):
-            continue
-        cites = f.get("citations") or []
-        if cites:
+        if isinstance(f, dict) and f.get("status") in ("found", "inferred") and f.get("citations"):
+            found.append((facet, key, f))
+    sites = Counter(_site(f["citations"][0].get("url")) for facet, _, f in found
+                    if facet != "ads")  # fmt: skip
+    own = domain or next(iter(sites.most_common(1)), ("", 0))[0]
+    out = []
+    for facet, key, f in found:
+        if facet == "ads" or _site(f["citations"][0].get("url")) == own:
             text = f"{key}: {_text(f['value'], CITES_PER_FACT + 2)}"
-            out.append((text[:MAX_LINE_CHARS], {**cites[0], "competitor": who}))
+            out.append((text[:MAX_LINE_CHARS], {**f["citations"][0], "competitor": who}))
     return out[:MAX_PARTY_LINES]
 
 
-def party_evidence(who: str, pack: dict[str, Any]) -> tuple[str, dict[str, dict[str, Any]]]:
+def party_evidence(who: str, pack: dict[str, Any], domain: str | None = None
+                   ) -> tuple[str, dict[str, dict[str, Any]]]:  # fmt: skip
     """One party's positioning facts as numbered lines, and what each id stands for."""
     out, refs = [], {}
-    for i, (text, c) in enumerate(_lines(who, pack), start=1):
+    for i, (text, c) in enumerate(_lines(who, pack, domain), start=1):
         refs[f"e{i}"] = {"text": text, "url": c.get("url"), "quote": c.get("quote"),
                          "competitor": who}  # fmt: skip
         out.append(f"[e{i}] {text}")
@@ -234,16 +250,19 @@ def _ask(reader: PageReader, settings: Settings, text: str,
 
 
 def themes(reader: PageReader, settings: Settings, you: dict[str, Any],
-           rivals: list[dict[str, Any]]) -> dict[str, Any]:  # fmt: skip
-    """The theme matrix of the company and its read competitors (``rivals``: name, pack):
-    each party's claims tagged on their own, then laid side by side."""
-    parties = [(YOU, you), *((r["name"], r["pack"]) for r in rivals)]
-    if not any(_lines(name, pack) for name, pack in parties[1:]):
+           rivals: list[dict[str, Any]], own_domain: str | None = None
+           ) -> dict[str, Any]:  # fmt: skip
+    """The theme matrix of the company and its read competitors (``rivals``: name, pack,
+    domain): each party's claims, from its own pages, tagged on their own, then laid side
+    by side. ``own_domain``: the company's site."""
+    parties = [(YOU, you, own_domain), *((r["name"], r["pack"], r.get("domain"))
+                                         for r in rivals)]  # fmt: skip
+    if not any(_lines(name, pack, d) for name, pack, d in parties[1:]):
         return {"status": "unavailable", "note": "no competitor's positioning was read"}
     rows: dict[str, list[dict[str, Any]]] = {}
     listed = theme_list(you)
-    for who, pack in parties:
-        text, refs = party_evidence(who, pack)
+    for who, pack, domain in parties:
+        text, refs = party_evidence(who, pack, domain)
         tagged = _ask(reader, settings, text, refs, listed) if refs else None
         for t in (tagged or {}).get("tags") or []:
             rows.setdefault(t["theme"], []).append(t["claim"])
@@ -252,8 +271,8 @@ def themes(reader: PageReader, settings: Settings, you: dict[str, Any],
     built = {"themes": [{"name": {"value": name}, "claims": claims}
                         for name, claims in rows.items()]}  # fmt: skip
     ad_urls = {p: {c["url"] for c in ((pack.get("ads") or {}).get("ads") or {})
-                   .get("citations") or []} for p, pack in parties}  # fmt: skip
-    return theme_matrix(built, [p for p, _ in parties], ad_urls)
+                   .get("citations") or []} for p, pack, _ in parties}  # fmt: skip
+    return theme_matrix(built, [p for p, _, _ in parties], ad_urls)
 
 
 # -- side-by-side tables (pure) ------------------------------------------------------

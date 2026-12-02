@@ -20,7 +20,10 @@ def site_page(path: str, body: str, head: str = "", duration: int = 200,
 @pytest.mark.parametrize(
     ("path", "kind"),
     [("/", "home"), ("/pricing", "pricing"), ("/book-a-demo", "demo"), ("/signup", "signup"),
-     ("/blog/x", "blog"), ("/hubspot-vs-acme", "comparison"), ("/contact", "contact"),
+     ("/blog/x", "blog"), ("/rival-vs-acme", "comparison"), ("/contact", "contact"),
+     ("/acme-alternative", "comparison"), ("/vs/acme", "comparison"),
+     # Two other things compared (a tutorial), not the rival against someone.
+     ("/python-vs-php", None), ("/blog/aws-vs-azure", "blog"),
      ("/customers/acme", "case_study"), ("/resources/ebook", "resources"), ("/about", None)],
 )  # fmt: skip
 def test_page_kind(path: str, kind: str | None) -> None:

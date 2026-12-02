@@ -40,6 +40,7 @@ from pydantic import ValidationError
 from sqlalchemy import Engine
 from sqlalchemy.exc import DBAPIError
 
+from .. import inference
 from ..config import ConfigError, Settings, load_settings, secret_values
 from ..db import make_engine
 from ..dossier import build_dossier
@@ -81,17 +82,19 @@ async def research(
 ) -> Report:
     """``run_research`` with the configured providers (search, dossier, cache, model)."""
     search = make_search(settings.search, search_transport)
-    model = ChatModel(settings.market, llm_transport) if settings.market.llm_model else None
+    model = (ChatModel(settings.market, llm_transport, settings.llm)
+             if settings.market.llm_model else None)  # fmt: skip
     store = MarketStore(engine) if engine is not None else None
     try:
-        return await run_research(
-            req, settings, search=search, transport=transport,
-            dossier=(lambda cid: build_dossier(engine, cid)) if engine is not None else None,
-            ads=(lambda domains: load_ads(engine, domains)) if engine is not None else None,
-            prior=store.latest_report if store is not None else None,
-            narrator=model.narrate if model is not None else None,
-            progress=progress, stop=stop,
-        )  # fmt: skip
+        with inference.bind(engine, workflow="market"):  # its model calls are logged
+            return await run_research(
+                req, settings, search=search, transport=transport,
+                dossier=(lambda cid: build_dossier(engine, cid)) if engine is not None else None,
+                ads=(lambda domains: load_ads(engine, domains)) if engine is not None else None,
+                prior=store.latest_report if store is not None else None,
+                narrator=model.narrate if model is not None else None,
+                progress=progress, stop=stop,
+            )  # fmt: skip
     finally:
         if search is not None:
             await search.aclose()

@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from gtm_crawler.adcopy import check_variant
+from gtm_crawler.adcopy import check_variant, promises
 from gtm_crawler.strategy_facts import YOU, _fact
 
 
@@ -495,3 +495,33 @@ def test_fact_ids_written_in_the_text_are_citations_not_placeholders() -> None:
     # A real placeholder is still refused, and so is an id no fact has.
     assert check_variant(good(primary_text="Hi [name], book now"), ALLOWED, RIVALS, None) is None
     assert check_variant(good(primary_text="Book now [f9]"), ALLOWED, RIVALS, None) is None
+
+
+def test_variants_promising_outcomes_are_dropped_even_when_the_site_says_so() -> None:
+    site = _fact(YOU, "Acme", ["positioning"], "value_propositions", "value propositions",
+                 "Acme · value propositions: 90% placement rate; job placement in Canada; "
+                 "we help students secure visas and jobs; placement assistance",
+                 None, [], "found")  # fmt: skip
+    site["id"] = "f9"
+    allowed = {**ALLOWED, "f9": site}
+    for change in ({"headline": "90% Placement Rate"},
+                   {"primary_text": "We help students secure visas and jobs abroad."},
+                   {"primary_text": "IELTS training and job placement in Canada."},
+                   {"headline": "Get hired in 60 days"}, {"headline": "100% job guarantee"},
+                   {"primary_text": "Gain hands-on experience and job placements."}):
+        assert check_variant(good(facts=["f9"], **change), allowed, RIVALS, None) is None, change
+    kept = check_variant(good(facts=["f9"], primary_text="Courses with placement assistance."),
+                         allowed, RIVALS, None)  # fmt: skip
+    assert kept is not None
+    assert promises("Placed students: 95%") and not promises("Placement assistance included")
+
+
+def test_ad_sets_keep_a_few_plain_interest_keywords(engine: Engine, company: int) -> None:
+    ids = _shown(engine, company, brief_inputs())
+    answer = _brief(ids)
+    answer["ad_sets"][0]["interests"] = [" AutoCAD ", "", 7, "x" * 61, "IELTS", "Revit",
+                                         "SolidWorks", "CATIA", "Python"]
+    got = campaign_workflow(engine, SETTINGS, Model(answer).reader(), company, brief_inputs())
+    sets = got["recommendations"][0]["brief"]["ad_sets"]
+    assert sets[0]["interests"] == ["AutoCAD", "IELTS", "Revit", "SolidWorks", "CATIA"]
+    assert sets[1]["interests"] == []

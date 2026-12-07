@@ -4,9 +4,10 @@ workflow) and the ads of a campaign brief (the Campaign workflow).
 The model writes; Python decides what may be shown. A variant is dropped, never
 repaired, when it breaks a rule (``check_variant``): Meta's length limits and call to
 action list; a number no cited fact states; a claim word ("best", "free"...) no cited
-fact holds; a placeholder; a competitor's name or the word itself; resting on no fact
-about the company; or the same words as the ad it replaces. Text only: no image is
-made or read. Nothing is ever written to an ad platform.
+fact holds; a promised outcome (a job, a visa, a placement rate); a placeholder; a
+competitor's name or the word itself; resting on no fact about the company; or the
+same words as the ad it replaces. Text only: no image is made or read. Nothing here is
+written to an ad platform (meta_publish and meta_autopilot do that).
 """
 
 from __future__ import annotations
@@ -34,6 +35,18 @@ META_CTAS = frozenset({"LEARN_MORE", "SIGN_UP", "SUBSCRIBE", "GET_QUOTE", "CONTA
 # Claims a company may make only where its own facts say so.
 CLAIMS = re.compile(r"#1\b|\b(?:guarantee\w*|number one|best|fastest|cheapest|free)\b", re.I)
 AT_RIVALS = re.compile(r"\b(?:compet\w*|rivals?)\b", re.I)
+# An outcome the reader is promised (a job, a visa, a placement rate): never in an ad,
+# even when the company's own site says it (Meta's and ASCI's rules on promises).
+OUTCOME = re.compile(r"\b(?:placement|placed)\s+(?:rate|record)\b|\d+\s*%\s*(?:job\s+)?"
+                     r"(?:placement|placed)|\bplaced\s+students\b|\bjob\s+placements?\b|"
+                     r"\bsecure\w*\s+(?:\w+\s+){0,3}?(?:jobs?|visas?)\b|\bget\s+hired\b|"
+                     r"\bjob\s+guarantee\w*|\bguarantee\w*\s+(?:a\s+)?(?:jobs?|placement|"
+                     r"visas?)\b", re.I)  # fmt: skip
+
+
+def promises(text: str) -> bool:
+    """Whether ``text`` promises an outcome (``OUTCOME``)."""
+    return OUTCOME.search(text) is not None
 PLACEHOLDER = re.compile(r"[{\[<]")
 # A fact id the model wrote into the text ("... without cost [f9]."): a citation.
 CITED = re.compile(r"\s*[\[(]\s*(f\d+(?:\s*,\s*f\d+)*)\s*[\])]")
@@ -63,6 +76,13 @@ def backing(f: Fact) -> bool:
 
 def _same(a: str, b: str) -> bool:
     return " ".join(a.split()).casefold() == " ".join(b.split()).casefold()
+
+
+def interests(raw: Any) -> list[str]:
+    """Up to ``MAX_INTERESTS`` plain keywords (targeting, not claims: no fact check);
+    meta_publish finds each among Meta's interests."""
+    words = [w.strip() for w in raw if isinstance(w, str)] if isinstance(raw, list) else []
+    return [w for w in words if 0 < len(w) <= 60][:MAX_INTERESTS]
 
 
 def check_variant(raw: Any, allowed: dict[str, Fact], rival_names: list[str],
@@ -97,7 +117,7 @@ def check_variant(raw: Any, allowed: dict[str, Fact], rival_names: list[str],
     if any(m.group(0).casefold() not in held.casefold() for t in ad
            for m in CLAIMS.finditer(t)):  # fmt: skip
         return None  # a claim the company's facts do not hold
-    if any(PLACEHOLDER.search(t) or AT_RIVALS.search(t) for t in ad):
+    if any(PLACEHOLDER.search(t) or AT_RIVALS.search(t) or promises(t) for t in ad):
         return None
     if any(re.search(rf"\b{re.escape(r)}\b", t, re.I) for r in rival_names if r for t in ad):
         return None  # never a competitor's name in an ad
@@ -320,6 +340,7 @@ def copy_workflow(engine: Engine, settings: Settings, reader: PageReader | None,
 MAX_RIVALS = 5
 MAX_RIVAL_ADS = 5
 MAX_SETS = 3
+MAX_INTERESTS = 5
 OBJECTIVES = {"signups": ("signup",), "leads": ("demo", "contact", "signup"),
               "sales": ("pricing",), "traffic": ()}  # fmt: skip
 OFFER_KEYS = ("offerings", "product_positioning", "tagline", "positioning_statement",
@@ -327,8 +348,11 @@ OFFER_KEYS = ("offerings", "product_positioning", "tagline", "positioning_statem
 CAMPAIGN_TASK = """Plan one Meta ad campaign for the company: who it is for, the angle that
 sets it apart from what its competitors' ads keep saying, and 2 or 3 ad sets of 2 or 3
 ready ads each. Answer with JSON only:
-{"objective": "signups|leads|sales|traffic", "audience": {"text": "...", "facts": ["f?"]}, "angle": {"text": "...", "versus": "what competitors' ads keep saying", "facts": ["f?"]}, "ad_sets": [{"name": "...", "angle": "...", "audience_note": "...", "variants": [{"angle": "...", "headline": "...", "primary_text": "...", "description": "", "cta": "LEARN_MORE|SIGN_UP|SUBSCRIBE|GET_QUOTE|CONTACT_US|BOOK_NOW|SHOP_NOW|DOWNLOAD|APPLY_NOW|GET_OFFER|ORDER_NOW|REQUEST_TIME", "rationale": "...", "facts": ["f?"]}]}], "landing_page": "one of the company's own pages", "test_first": "an ad set name", "watch": ["ctr", "cvr", "cpa"], "facts": ["f?"]}
+{"objective": "signups|leads|sales|traffic", "audience": {"text": "...", "facts": ["f?"]}, "angle": {"text": "...", "versus": "what competitors' ads keep saying", "facts": ["f?"]}, "ad_sets": [{"name": "...", "angle": "...", "audience_note": "...", "interests": ["..."], "variants": [{"angle": "...", "headline": "...", "primary_text": "...", "description": "", "cta": "LEARN_MORE|SIGN_UP|SUBSCRIBE|GET_QUOTE|CONTACT_US|BOOK_NOW|SHOP_NOW|DOWNLOAD|APPLY_NOW|GET_OFFER|ORDER_NOW|REQUEST_TIME", "rationale": "...", "facts": ["f?"]}]}], "landing_page": "one of the company's own pages", "test_first": "an ad set name", "watch": ["ctr", "cvr", "cpa"], "facts": ["f?"]}
 headline at most 40 characters, primary_text at most 125, description at most 30.
+"interests": 2 to 5 plain Meta interest keywords the set's people follow (subjects,
+skills, tools, hobbies, e.g. "AutoCAD", "IELTS"); never ages, places, or sensitive traits
+(health, religion, politics, money trouble).
 Use ONLY the numbered facts and cite them. Ads never name a competitor; "versus" may name
 them but says only what their ads say, never their spend, reach, targeting or results.
 Write no number, price or claim (best, free, guaranteed, #1) a cited fact does not state.
@@ -458,6 +482,7 @@ def campaign_workflow(engine: Engine, settings: Settings, reader: PageReader | N
                 continue
             sets.append({"name": str(raw["name"]).strip(), "angle": str(raw.get("angle") or ""),
                          "audience_note": str(raw.get("audience_note") or ""),
+                         "interests": interests(raw.get("interests")),
                          "variants": kept})  # fmt: skip
         if not sets:
             return None, dropped + 1

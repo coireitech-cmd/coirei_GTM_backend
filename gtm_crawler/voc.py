@@ -47,6 +47,7 @@ from .voice import (
     Item,
     app_id,
     app_store_items,
+    city_of,
     load_items,
     places_items,
     search_items,
@@ -391,7 +392,8 @@ async def _collect(engine: Engine, settings: Settings, search: Any, collector: A
     """One party's reviews from every source that applies, stored; why any gave none."""
     cfg = settings.voc
     apps: list[str] = []  # app-store listings found: the App Store feed is read for them
-    items, notes = await search_items(search, collector, p["name"], p["domain"], cfg, apps)
+    items, notes = await search_items(search, collector, p["name"], p["domain"], cfg, apps,
+                                      city_of(p["address"]))
     feeds = []
     if app := app_id(apps):
         feeds.append(app_store_items(app, p["domain"], cfg, transport))

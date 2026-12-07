@@ -26,9 +26,11 @@ from gtm_crawler.voice import (
     ReviewImportError,
     app_id,
     app_store_items,
+    city_of,
     customer_text,
     import_reviews,
     load_items,
+    names_it,
     passages,
     places_items,
     prune_items,
@@ -591,3 +593,36 @@ def test_feeds_say_why_on_http_error() -> None:
         [],
         "the App Store feed could not be read",
     )
+
+
+def test_a_name_of_plain_words_needs_the_domain_or_the_city_on_a_forum() -> None:
+    gaming = "https://www.reddit.com/r/gaming/comments/1/what_you_learn_through"
+    assert not names_it(gaming, "I can't keep up what you learn through heroes",
+                        "practice your aim", "Learn Through", "learnthrough.example", "Chennai")
+    assert names_it("https://www.reddit.com/r/Chennai/comments/1/learn_through_tambaram",
+                    "Learn Through in Tambaram, Chennai - worth it?", None, "Learn Through",
+                    "learnthrough.example", "Chennai")  # fmt: skip
+    assert names_it("https://www.quora.com/Is-learnthrough-example-good",
+                    "Is learnthrough.example good?",
+                    None, "Learn Through", "learnthrough.example", None)  # fmt: skip
+    assert names_it("https://www.reddit.com/r/x/comments/1/a", "Thoughts on LearnThrough?", None,
+                    "Learn Through", "learnthrough.example", None)  # fmt: skip
+    # Without a city, the bare phrase is not enough.
+    assert not names_it("https://www.reddit.com/r/x/comments/1/a", "Learn Through review", None,
+                        "Learn Through", "learnthrough.example", None)  # fmt: skip
+    # A one-word brand is its domain word, as before.
+    assert names_it("https://www.reddit.com/r/x/comments/1/acme_is_slow", "Acme is slow", None,
+                    "Acme", "acme.example", None)  # fmt: skip
+    assert city_of("Chennai, Tamil Nadu, India") == "Chennai" and city_of(None) is None
+    assert queries("Learn Through", "Chennai")[2][0] == '"Learn Through" Chennai'
+
+
+def test_search_items_drop_forum_posts_that_only_share_the_phrase() -> None:
+    gaming = "https://www.reddit.com/r/Guildwars2/comments/1q/all_you_learn_through"
+    local = "https://www.reddit.com/r/Chennai/comments/2/learn_through_tambaram"
+    search = FakeSearch([result(gaming, "all you learn through builds"),
+                         result(local, "Learn Through Chennai review")])  # fmt: skip
+    collector = FakeCollector({u: (RetrievalStatus.BLOCKED, None) for u in (gaming, local)})
+    items, _ = asyncio.run(search_items(search, collector, "Learn Through", "learnthrough.example",
+                                        VocSettings(), city="Chennai"))  # fmt: skip
+    assert {i["url"] for i in items} == {local}

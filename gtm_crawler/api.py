@@ -47,6 +47,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
@@ -89,8 +90,7 @@ from .live import Screenshots, recent_pages, stored_page
 from .log import configure_logging
 from .market.api import add_market_routes
 from .meta_ads import add_meta_ads_routes
-from .meta_publish import PublishError
-from .meta_publish import publish as publish_brief
+from .meta_run import add_meta_run_routes
 from .metrics import instrument_engine
 from .onboarding import VerificationRequest, onboarding_view, save_verification, verification
 from .own_social import own_social
@@ -171,18 +171,6 @@ class CampaignImport(BaseModel):
     columns: dict[str, str] | None = None
 
 
-class PublishIn(BaseModel):
-    """Where and how much: the Meta ad account connection, the Facebook Page the ads run
-    as, the campaign's daily budget (minor currency unit) and the country targeted."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    connection_id: int
-    page_id: str = Field(min_length=1, max_length=40)
-    daily_budget: int = Field(gt=0)
-    country: str = Field(min_length=2, max_length=2)
-
-
 class Decision(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -233,7 +221,10 @@ def job_view(job: Any, crawls: list[Any]) -> dict[str, Any]:
     }  # fmt: skip
 
 
-def create_app(settings: Settings, engine: Engine) -> FastAPI:
+def create_app(settings: Settings, engine: Engine,
+               meta_transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
+    """``meta_transport``: how the Meta ads routes reach Graph (tests and the console
+    wizard's tests fake it); None is the network."""
     # No Swagger/ReDoc HTML pages: the API serves JSON only (/openapi.json stays),
     # unless api.docs turns Swagger UI on for local development.
     docs_url = "/docs" if settings.api.docs else None
@@ -871,28 +862,6 @@ def create_app(settings: Settings, engine: Engine) -> FastAPI:
             raise _reasoning_error(exc) from exc
 
     @app.post(
-        "/v1/companies/{company_id}/recommendations/{recommendation_id}/publish",
-        dependencies=guarded,
-        tags=["Reasoning"],
-        summary="Create an accepted campaign brief in Meta, paused",
-        responses={**NO_COMPANY, 409: {"description": "Not an accepted, unpublished brief, "
-                                                      "or Meta refused."}},
-    )
-    async def post_publish(company_id: int, recommendation_id: int, body: PublishIn) -> Any:
-        """Creates the brief in the company's connected Meta ad account: one campaign
-        (`daily_budget` in the account's minor currency unit), an ad set per brief ad set
-        (`country`), an ad per variant on the Facebook Page `page_id`, every one PAUSED:
-        nothing delivers until a person turns it on in Ads Manager. Needs a connection
-        granted `ads_management`. Returns the ids and how long each Meta call took."""
-        await run_in_threadpool(company, company_id)
-        try:
-            return jsonable_encoder(await publish_brief(
-                engine, settings, company_id, recommendation_id, body.connection_id,
-                body.page_id, body.daily_budget, body.country))  # fmt: skip
-        except PublishError as exc:
-            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
-
-    @app.post(
         "/v1/companies/{company_id}/recommendations/{recommendation_id}/experiment",
         dependencies=guarded,
         tags=["Reasoning"],
@@ -1347,6 +1316,7 @@ def create_app(settings: Settings, engine: Engine) -> FastAPI:
     add_market_routes(app, settings, engine, guarded)
     add_integration_routes(app, settings.integrations, engine, guarded, company)
     add_meta_ads_routes(app, settings, engine, guarded, company)
+    add_meta_run_routes(app, settings, engine, guarded, company, meta_transport)
 
     @app.get("/v1/companies/{company_id}/social", dependencies=guarded,
              tags=["Integrations"], summary="Read the company's connected social accounts",

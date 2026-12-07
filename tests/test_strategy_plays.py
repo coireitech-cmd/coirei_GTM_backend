@@ -270,6 +270,7 @@ def test_inline_ids_are_cited_stripped_and_must_be_known() -> None:
 
 def test_a_draft_that_claims_too_much_is_dropped_not_cut() -> None:
     for body in ("Unlike Zoho we are quick", "Hi {name}", "Hi " + "word " * 200,
+                 "Setup with job placements for every shop",
                  "The best setup"):  # fmt: skip
         draft = {"subject": "Hello", "body": body}
         play, dropped = _plays(_answer(draft=draft), rivals={"zoho"})
@@ -509,3 +510,18 @@ def test_a_signal_citing_a_rival_does_not_make_its_host_your_own(engine: Engine)
 def test_a_step_opening_with_you_is_no_observation(engine: Engine) -> None:
     got = _one_play(engine, "You email ten shops", "Hi {first_name}, setup in a day")
     assert got["plays"] and got["plays"][0]["first_step"] == "You email ten shops"
+
+
+def test_outlines_take_a_written_null_pain_and_a_plural_segment() -> None:
+    # Skill Across, 2026-12-02: "pain": "Null" and "Small business owners" for the listed
+    # "Small business owner" dropped every play.
+    ch, allowed = _kept()
+    ch["who"][0]["label"] = "Small business owner in engineering"
+    for pain in ("Null", "none", "N/A", None):
+        seg = "Small business owners in engineering"
+        plays, _ = validate_outlines({"plays": [_play(segment=seg, pain=pain)]}, ch, allowed)
+        assert plays and plays[0]["pain"] is None, pain
+    plays, _ = validate_outlines({"plays": [_play(segment=seg, pain="Training quality")]}, ch,
+                                 allowed)  # Skill Across, 2026-12-03: a made-up pain
+    assert [(p["segment"], p["pain"]) for p in plays] == [("Small business owner in engineering",
+                                                          None)]

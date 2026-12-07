@@ -1077,6 +1077,133 @@ class SocialConnection(Base):
                                                  server_default=func.now())  # fmt: skip
 
 
+LEAD_MODES = ("traffic", "pixel", "instant_form")
+
+
+class MetaAdsSettings(Base):
+    """How the pipeline may run ads on one connected Meta ad account (meta_run.py): the
+    Page, Pixel or Instant Form the ads use, where they show, and the guardrails the
+    executor keeps to (money in the account's minor unit: paise, cents). ``kill``: nothing
+    is published, activated or changed; ``auto_apply`` off: recommendations wait for a
+    person."""
+
+    __tablename__ = "meta_ads_settings"
+    __table_args__ = (CheckConstraint(_in("lead_mode", LEAD_MODES), name="lead_mode"),)
+
+    connection_id: Mapped[int] = mapped_column(
+        ForeignKey("social_connection.id", ondelete="CASCADE"), primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organization.id"), index=True)
+    page_id: Mapped[str | None] = mapped_column(Text)
+    pixel_id: Mapped[str | None] = mapped_column(Text)
+    custom_event_type: Mapped[str | None] = mapped_column(Text)
+    lead_mode: Mapped[str] = mapped_column(Text, server_default="traffic")
+    lead_form: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    countries: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=text("'{}'::text[]"))
+    custom_locations: Mapped[list[Any]] = mapped_column(JSONB,
+                                                        server_default=text("'[]'::jsonb"))
+    age_min: Mapped[int] = mapped_column(Integer, server_default=text("18"))
+    age_max: Mapped[int] = mapped_column(Integer, server_default=text("65"))
+    special_ad_categories: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), server_default=text("'{}'::text[]"))
+    # {"include": [{id, name, type}], "exclude": [...]}: Meta detailed targeting a person
+    # picked (meta_publish.targeting); the brief's own interests are added per ad set.
+    detailed_targeting: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb"))
+    daily_cap: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    budget_step_pct: Mapped[int] = mapped_column(Integer, server_default=text("20"))
+    min_spend_to_pause: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    target_cpa: Mapped[int | None] = mapped_column(BigInteger)
+    max_writes_per_day: Mapped[int] = mapped_column(Integer, server_default=text("20"))
+    auto_apply: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    kill: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    # meta_autopilot.py: publish and turn on briefs without a person, posters from a
+    # folder, the daily budget cut from the monthly one (minor unit).
+    autopilot: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    poster_dir: Mapped[str | None] = mapped_column(Text)
+    monthly_budget: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True),
+                                                 server_default=func.now())  # fmt: skip
+
+
+class MetaWrite(Base):
+    """Every change the pipeline asked Meta for (meta_api.py), append only: who (the
+    executor, or a route), what, the object's state before, Meta's answer. Never a token."""
+
+    __tablename__ = "meta_write"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organization.id"), index=True)
+    connection_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    recommendation_id: Mapped[int | None] = mapped_column(BigInteger)
+    actor: Mapped[str] = mapped_column(Text)
+    method: Mapped[str] = mapped_column(Text)
+    object_path: Mapped[str] = mapped_column(Text)
+    before: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    request: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    response: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    ok: Mapped[bool] = mapped_column(Boolean)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _created_at()
+
+
+class CreativeAsset(Base):
+    """An image the company gave for its ads (creatives.py), stored in the raw store by
+    digest; ``image_hashes``: Meta's hash for it per ad account it was uploaded to."""
+
+    __tablename__ = "creative_asset"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organization.id"), index=True)
+    digest: Mapped[str] = mapped_column(Text)
+    filename: Mapped[str] = mapped_column(Text)
+    mime: Mapped[str] = mapped_column(Text)
+    width: Mapped[int] = mapped_column(Integer)
+    height: Mapped[int] = mapped_column(Integer)
+    bytes: Mapped[int] = mapped_column(Integer)
+    image_hashes: Mapped[dict[str, str]] = mapped_column(JSONB,
+                                                         server_default=text("'{}'::jsonb"))
+    created_at: Mapped[datetime] = _created_at()
+
+
+class MetaAdState(Base):
+    """An ad's delivery and review state at its last sync (meta_ads.py): Meta's
+    ``effective_status`` (DISAPPROVED, WITH_ISSUES, ACTIVE…), its review feedback and its
+    ad set's learning stage."""
+
+    __tablename__ = "meta_ad_state"
+
+    connection_id: Mapped[int] = mapped_column(
+        ForeignKey("social_connection.id", ondelete="CASCADE"), primary_key=True)
+    ad_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    adset_id: Mapped[str | None] = mapped_column(Text)
+    campaign_id: Mapped[str | None] = mapped_column(Text)
+    effective_status: Mapped[str | None] = mapped_column(Text)
+    review_feedback: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    learning: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True),
+                                                 server_default=func.now())  # fmt: skip
+
+
+class MetaLead(Base):
+    """One Instant Form lead (meta_ads.py). Its answers are personal data: kept encrypted
+    (``fields_enc``, connect.seal), shown only to the company."""
+
+    __tablename__ = "meta_lead"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organization.id"), index=True)
+    connection_id: Mapped[int] = mapped_column(
+        ForeignKey("social_connection.id", ondelete="CASCADE"), index=True)
+    form_id: Mapped[str] = mapped_column(Text)
+    lead_id: Mapped[str] = mapped_column(Text, unique=True)
+    ad_id: Mapped[str | None] = mapped_column(Text)
+    adset_id: Mapped[str | None] = mapped_column(Text)
+    campaign_id: Mapped[str | None] = mapped_column(Text)
+    created_time: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    fields_enc: Mapped[bytes] = mapped_column(LargeBinary)
+    created_at: Mapped[datetime] = _created_at()
+
+
 class VoiceItem(Base):
     """One customer's words about a company (voice.py): a review or forum post, from a
     search snippet (``snippet``: may be cut short), a page robots.txt let us read, an

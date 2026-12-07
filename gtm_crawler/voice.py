@@ -206,12 +206,41 @@ RESULTS_PER_QUERY = 10
 APP_LISTINGS = ("apps.apple.com", "play.google.com")
 
 
-def queries(name: str) -> list[tuple[str, tuple[str, ...]]]:
+def queries(name: str, city: str | None = None) -> list[tuple[str, tuple[str, ...]]]:
     """The searches for what customers say about ``name``, each with the sites it is
-    restricted to: review sites, review sites and forums, forums."""
+    restricted to: review sites, review sites and forums, forums (with its city when
+    known: a forum post about a local business names where it is)."""
     return [(f'"{name}" reviews', REVIEW_SOURCES),
             (f'"{name}" complaints', REVIEW_SOURCES + FORUMS),
-            (f'"{name}"', FORUMS)]  # fmt: skip
+            (f'"{name}" {city}' if city else f'"{name}"', FORUMS)]  # fmt: skip
+
+
+_WORDS = re.compile(r"[a-z0-9]+")
+
+
+def city_of(address: str | None) -> str | None:
+    """The first part of an address ("Chennai, Tamil Nadu, India" -> "Chennai")."""
+    head = (address or "").split(",")[0].strip()
+    return head or None
+
+
+def names_it(url: str, title: str | None, snippet: str | None, name: str, domain: str,
+             city: str | None) -> bool:  # fmt: skip
+    """Whether a forum post is about this company, not a phrase its name shares with
+    ordinary language ("mechanical skill across games" is not Skill Across): it names
+    the domain ("skillacross.com", or "skillacross" as a word), or the name with the
+    company's city."""
+    path = re.sub(r"[_\-/+]", " ", urlsplit(url).path.lower())
+    text = f"{path} {title or ''} {snippet or ''}".lower()
+    words = set(_WORDS.findall(text))
+    if domain.lower() in text or domain.split(".")[0].lower() in words:
+        return True
+    name_words = _WORDS.findall(name.lower())
+    named = (
+        bool(name_words)
+        and re.search(r"\b" + r"\W+".join(map(re.escape, name_words)) + r"\b", text) is not None
+    )
+    return named and city is not None and set(_WORDS.findall(city.lower())) <= words
 
 
 def _fits(text: str) -> bool:
@@ -294,10 +323,11 @@ def _item(domain: str, url: str, text: str, origin: str, snippet: bool) -> Item:
 
 
 async def search_items(search: Any, collector: Any, name: str, domain: str,
-                       cfg: VocSettings, apps: list[str] | None = None
-                       ) -> tuple[list[Item], list[str]]:  # fmt: skip
+                       cfg: VocSettings, apps: list[str] | None = None,
+                       city: str | None = None) -> tuple[list[Item], list[str]]:  # fmt: skip
     """What customers say about ``name`` on review sites and forums, and why anything
-    is missing. Each result about it (not its own pages, not a comparison) gives its
+    is missing. Each result about it (not its own pages, not a comparison; on a forum,
+    one that names it beyond a phrase, ``names_it``) gives its
     snippet; the first ``cfg.max_pages`` result pages are read: fetched when robots.txt
     allows, the search provider's copy when it allows but the site refused us, and
     nothing more (the snippet only) when robots.txt forbids or could not be checked.
@@ -317,7 +347,7 @@ async def search_items(search: Any, collector: Any, name: str, domain: str,
             seen.add(key)
             items.append(it)
 
-    for query, include in queries(name):
+    for query, include in queries(name, city):
         try:
             _, results = await search.search(query, RESULTS_PER_QUERY, include, family="voice")
         except SearchError as exc:
@@ -329,6 +359,10 @@ async def search_items(search: Any, collector: Any, name: str, domain: str,
             except InvalidUrl:
                 continue
             if own or not about(r.url, r.title, name, domain) or reviews_another(r.url, domain):
+                continue
+            forum = any(url_host(r.url) == f or url_host(r.url).endswith("." + f)
+                        for f in FORUMS)  # fmt: skip
+            if forum and not names_it(r.url, r.title, r.snippet, name, domain, city):
                 continue
             if url_host(r.url) in APP_LISTINGS:
                 if apps is not None and r.url not in apps:

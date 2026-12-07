@@ -246,7 +246,7 @@ google_client_id = ""
 google_client_secret = ""
 linkedin_client_id = ""
 linkedin_client_secret = ""
-graph_version = "v21.0"
+graph_version = "v26.0"
 linkedin_version = "202411"
 timeout = 20.0
 

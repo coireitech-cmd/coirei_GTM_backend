@@ -12,7 +12,8 @@ here and its numbers only those of the signal fact it cites:
 * delivery (impressions) fell notably while spend did not -> check fatigue.
 
 Each carries ``key`` (rule, platform, level, entity) so the plan can tell the same
-action from one run to the next.
+action from one run to the next, and ``target`` (the same, with its campaign) for the
+optimizer (meta_apply.py).
 """
 
 from __future__ import annotations
@@ -33,6 +34,8 @@ LABEL = {"ctr": "CTR", "link_ctr": "link CTR", "cvr": "CVR"}
 def _rec(rule: str, i: dict[str, Any], fact: dict[str, Any], **fields: Any) -> dict[str, Any]:
     return {"facts": [fact["id"]], "rationale": fact["text"], "missing": [],
             "key": f"rules:{rule}:{i['platform']}:{i['entity_level']}:{i['entity_id']}",
+            "target": {"platform": i["platform"], "level": i["entity_level"],
+                       "id": i["entity_id"], "campaign_id": i["campaign_id"]},
             **fields}  # fmt: skip
 
 

@@ -26,9 +26,11 @@ from gtm_crawler.voice import (
     ReviewImportError,
     app_id,
     app_store_items,
+    city_of,
     customer_text,
     import_reviews,
     load_items,
+    names_it,
     passages,
     places_items,
     prune_items,
@@ -591,3 +593,35 @@ def test_feeds_say_why_on_http_error() -> None:
         [],
         "the App Store feed could not be read",
     )
+
+
+def test_a_name_of_plain_words_needs_the_domain_or_the_city_on_a_forum() -> None:
+    gaming = "https://www.reddit.com/r/OverwatchUniversity/comments/v2hj9w/mechanical_skill_across"
+    assert not names_it(gaming, "I can't keep up mechanical skill across heroes",
+                        "practice your aim", "Skill Across", "skillacross.com", "Chennai")
+    assert names_it("https://www.reddit.com/r/Chennai/comments/1/skill_across_tambaram",
+                    "Skill Across in Tambaram, Chennai - worth it?", None, "Skill Across",
+                    "skillacross.com", "Chennai")  # fmt: skip
+    assert names_it("https://www.quora.com/Is-skillacross-com-good", "Is skillacross.com good?",
+                    None, "Skill Across", "skillacross.com", None)  # fmt: skip
+    assert names_it("https://www.reddit.com/r/x/comments/1/a", "Thoughts on SkillAcross?", None,
+                    "Skill Across", "skillacross.com", None)  # fmt: skip
+    # Without a city, the bare phrase is not enough.
+    assert not names_it("https://www.reddit.com/r/x/comments/1/a", "Skill Across review", None,
+                        "Skill Across", "skillacross.com", None)  # fmt: skip
+    # A one-word brand is its domain word, as before.
+    assert names_it("https://www.reddit.com/r/x/comments/1/acme_is_slow", "Acme is slow", None,
+                    "Acme", "acme.example", None)  # fmt: skip
+    assert city_of("Chennai, Tamil Nadu, India") == "Chennai" and city_of(None) is None
+    assert queries("Skill Across", "Chennai")[2][0] == '"Skill Across" Chennai'
+
+
+def test_search_items_drop_forum_posts_that_only_share_the_phrase() -> None:
+    gaming = "https://www.reddit.com/r/Guildwars2/comments/1q/shared_utility_skill_across"
+    local = "https://www.reddit.com/r/Chennai/comments/2/skill_across_tambaram"
+    search = FakeSearch([result(gaming, "shared utility skill across builds"),
+                         result(local, "Skill Across Chennai review")])  # fmt: skip
+    collector = FakeCollector({u: (RetrievalStatus.BLOCKED, None) for u in (gaming, local)})
+    items, _ = asyncio.run(search_items(search, collector, "Skill Across", "skillacross.com",
+                                        VocSettings(), city="Chennai"))  # fmt: skip
+    assert {i["url"] for i in items} == {local}

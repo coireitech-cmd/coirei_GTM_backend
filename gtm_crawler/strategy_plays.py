@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 from sqlalchemy import Engine
 
+from .adcopy import promises
 from .analysis import NO_MODEL
 from .config import LlmSettings
 from .extract.llm import LlmError, PageReader
@@ -219,8 +220,14 @@ def _full(s: str) -> str:
 
 
 def _key(s: str) -> str:
-    """``_full`` cut at " (" ("X (formerly Twitter)" is "x")."""
-    return _full(s).split(" (")[0]
+    """``_full`` cut at " (" ("X (formerly Twitter)" is "x"), each word without a plural
+    "s" ("Small business owners" is the listed "Small business owner")."""
+    return " ".join(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w
+                    for w in _full(s).split(" (")[0].split())  # fmt: skip
+
+
+# What a model writes for "no pain" when it does not write null.
+NO_PAIN = frozenset({"", "none", "null", "n/a", "na", "-", "no pain", "nil"})
 
 
 def _pick(label: Any, pool: list[dict[str, Any]], *fields: str) -> dict[str, Any] | None:
@@ -252,11 +259,10 @@ def _outline(raw: Any, ch: dict[str, list[dict[str, Any]]], allowed: dict[str, F
     if who is None:
         return None
     pain = None
-    # with no pain to pick from, a made-up pain is left out, not the play
-    if ch["pains"] and str(raw.get("pain") or "").strip().casefold() not in ("", "none", "n/a"):
+    # a pain not on the list (made up, or none to pick from) is left out, not the play:
+    # a play may lead with no pain
+    if ch["pains"] and str(raw.get("pain") or "").strip().casefold() not in NO_PAIN:
         pain = _pick(raw["pain"], ch["pains"], "text")
-        if pain is None:
-            return None
     ids = [i for i in dict.fromkeys(cited) if i in allowed]  # an unknown id is dropped
     ids = list(dict.fromkeys([*ids, *who["facts"], *(pain["facts"] if pain else [])]))
     ids = [i for i in ids if i in allowed]
@@ -372,8 +378,9 @@ def validate_play(answer: Any, outline: dict[str, Any], allowed: dict[str, Fact]
             out = out.replace("{company}", own)
         if limit and len(out.split()) > limit:
             return None
-        if step and observation(out, names) or not step and _STRAY.search(out):
-            return None
+        if step and observation(out, names) or not step and (_STRAY.search(out)
+                                                             or promises(out)):  # fmt: skip
+            return None  # sent copy promises no outcome (a job, a visa, a placement rate)
         if _BRACES.search(out) and (step or fmt not in PERSONAL):  # nobody fills it in
             return None
         if not step:  # sent copy says what the company publishes, not review shares

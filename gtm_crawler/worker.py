@@ -249,6 +249,10 @@ async def _process_job(
     outcome = await finish(status, job_result(out), error)
     if outcome == JobState.COMPLETED:
         await asyncio.to_thread(chain, jobs, settings, job)
+        if getattr(job, "kind", "crawl") == "reasoning":
+            from .meta_apply import after_reasoning
+
+            await after_reasoning(engine, settings, job.organization_id)
     return outcome
 
 

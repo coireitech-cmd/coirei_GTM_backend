@@ -13,7 +13,9 @@ late conversions arrive, and the newer numbers win (the old rows are kept, super
   Meta's 7-day click, 1-day view attribution (Ads Manager's default numbers). None
   chosen: no conversions are stored (CTR, CPC, CPM still work).
 * When: the worker's idle sweep (``sweep``, at most hourly) syncs each account not
-  synced for ``SYNC_EVERY`` and queues a reasoning job when results changed; a new
+  synced for ``SYNC_EVERY`` and queues a reasoning job when results changed. While a
+  campaign we published runs: every ``ACTIVE_SYNC_EVERY``, through today (the partial day
+  is restated by the next sync), and its Instant Form leads are pulled too. A new
   connection (``last_synced_at`` null) is picked up by the next sweep. Each reasoning
   job also syncs first (accounts not synced for an hour).
 * Two workers never sync one account: a sync claims it by moving ``last_synced_at``
@@ -34,13 +36,13 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Engine, select, update
+from sqlalchemy import Engine, func, select, update
 from starlette.concurrency import run_in_threadpool
 
 from .campaigns import CampaignImportError, import_campaigns
 from .config import Settings
 from .connect import mark, stored, token_for
-from .db.models import SocialConnection
+from .db.models import CampaignMetric, MetaAdsSettings, Recommendation, SocialConnection
 from .jobs import company_root
 
 log = logging.getLogger(__name__)
@@ -49,6 +51,9 @@ KIND = "meta_ad_account"
 BACKFILL_DAYS = 90
 RESYNC_DAYS = 28
 SYNC_EVERY = timedelta(hours=24)
+# An account with a campaign we published running: its results feed the optimizer.
+# Under the hourly sweep so a sweep a few seconds early still syncs.
+ACTIVE_SYNC_EVERY = timedelta(minutes=55)
 BEFORE_REASONING = timedelta(hours=1)
 SWEEP_SECONDS = 3600
 MAX_PAGES = 200
@@ -102,8 +107,11 @@ async def _all(client: httpx.AsyncClient, url: str, token: str,
     return out
 
 
-def _window(last_synced: datetime | None, now: datetime) -> dict[str, str]:
-    until = now.date() - timedelta(days=1)  # today is not over
+def _window(last_synced: datetime | None, now: datetime,
+            today: bool = False) -> dict[str, str]:  # fmt: skip
+    # ponytail: "today" is the UTC date, Meta's is the account's time zone (IST: the first
+    # 5.5 h of its day are read once UTC's day turns); store the account's zone if it matters.
+    until = now.date() - timedelta(days=0 if today else 1)  # else: today is not over
     days = BACKFILL_DAYS if last_synced is None else RESYNC_DAYS
     return {"since": str(until - timedelta(days=days - 1)), "until": str(until)}
 
@@ -199,9 +207,10 @@ def _due(row: Any, now: datetime, max_age: timedelta) -> bool:
 
 async def sync_company(engine: Engine, settings: Settings, organization_id: int,
                        max_age: timedelta, now: datetime | None = None,
-                       transport: httpx.AsyncBaseTransport | None = None
-                       ) -> dict[str, Any]:  # fmt: skip
-    """Sync each of the company's connected ad accounts not synced for ``max_age``:
+                       transport: httpx.AsyncBaseTransport | None = None,
+                       today: bool = False) -> dict[str, Any]:  # fmt: skip
+    """Sync each of the company's connected ad accounts not synced for ``max_age``
+    (through ``today``'s partial results if asked):
     ``accounts`` tried, rows ``added`` and ``superseded``, ``notes`` (what failed).
     Never raises for one account's failure."""
     now = now or datetime.now(UTC)
@@ -226,7 +235,7 @@ async def sync_company(engine: Engine, settings: Settings, organization_id: int,
                 continue
             try:
                 got_rows, ads = await fetch(settings, client, token, row.account_id,
-                                            _window(row.last_synced_at, now))  # fmt: skip
+                                            _window(row.last_synced_at, now, today))  # fmt: skip
                 if got_rows:
                     got = await asyncio.to_thread(
                         import_campaigns, engine, to_csv(got_rows, ads, row.conversion_event),
@@ -257,6 +266,15 @@ def due_companies(engine: Engine, now: datetime, max_age: timedelta = SYNC_EVERY
             .order_by(c.organization_id)).scalars())  # fmt: skip
 
 
+def running_companies(engine: Engine) -> set[int]:
+    """Companies with a campaign we published turned on (meta_run.activate)."""
+    r = Recommendation
+    with engine.connect() as conn:
+        return set(conn.execute(select(r.organization_id).distinct().where(
+            r.workflow == "campaign",
+            r.payload["published"]["status"].astext == "ACTIVE")).scalars())
+
+
 async def sweep(engine: Engine, settings: Settings, jobs: Any, now: datetime | None = None,
                 transport: httpx.AsyncBaseTransport | None = None) -> list[int]:
     """Sync every company with an account due; queue a reasoning job for each whose
@@ -267,8 +285,18 @@ async def sweep(engine: Engine, settings: Settings, jobs: Any, now: datetime | N
         return []
     now = now or datetime.now(UTC)
     queued = []
-    for org in await run_in_threadpool(due_companies, engine, now):
-        got = await sync_company(engine, settings, org, SYNC_EVERY, now, transport)
+    running = await run_in_threadpool(running_companies, engine)
+    due = set(await run_in_threadpool(due_companies, engine, now)) | (
+        set(await run_in_threadpool(due_companies, engine, now, ACTIVE_SYNC_EVERY)) & running)
+    for org in sorted(due):
+        age = ACTIVE_SYNC_EVERY if org in running else SYNC_EVERY
+        got = await sync_company(engine, settings, org, age, now, transport, org in running)
+        if org in running:
+            from . import meta_experiment  # it imports meta_run, which imports this module
+
+            ok = await _pull_leads(engine, settings, org, transport)
+            for line in await meta_experiment.step(engine, settings, org, now, transport, ok):
+                print(line, flush=True)
         if got["added"] or got["superseded"]:
             root = await run_in_threadpool(company_root, engine, org)
             try:
@@ -278,7 +306,106 @@ async def sweep(engine: Engine, settings: Settings, jobs: Any, now: datetime | N
             except Exception as exc:  # noqa: BLE001 - a sweep never stops the worker
                 log.warning("meta_ads.queue_failed", extra={"organization_id": org,
                                                             "error": str(exc)})  # fmt: skip
+    for org in sorted(running):  # each sweep (and a worker's first): the console's numbers
+        print(await run_in_threadpool(scoreboard, engine, org, settings), flush=True)
     return queued
+
+
+def scoreboard(engine: Engine, organization_id: int, settings: Settings) -> str:
+    """Each running campaign we published, as stored: a row per day and the total (spend,
+    times shown, people reached, link clicks, leads: the chosen conversion), then whether
+    the optimizer (meta_apply) can act on it and why not."""
+    r, m = Recommendation, CampaignMetric
+    with engine.connect() as conn:
+        pubs = conn.execute(select(r.payload).where(
+            r.organization_id == organization_id, r.workflow == "campaign",
+            r.payload["published"]["status"].astext == "ACTIVE")).scalars().all()
+        out = []
+        for p in pubs:
+            camp = str(p["published"]["campaign_id"])
+            days = conn.execute(select(
+                m.day, func.sum(m.spend), func.sum(m.impressions), func.sum(m.reach),
+                func.sum(m.link_clicks), func.sum(m.conversions)).where(
+                m.organization_id == organization_id, m.campaign_id == camp,
+                m.superseded_by.is_(None)).group_by(m.day).order_by(m.day)).all()
+            name = ((p.get("brief") or {}).get("angle") or {}).get("text") or ""
+            out.append(f"\nCampaign {camp} {name}".rstrip())
+            out.append(f"{'Day':<11}{'Spend':>9}{'Shown':>8}{'Reached':>9}{'Clicks':>8}"
+                       f"{'Leads':>7}{'Cost/lead':>11}")
+            total = [0.0, 0, 0, 0]
+            for d, spend, shown, reach, clicks, leads in days:
+                vals = [float(spend or 0), int(shown or 0), int(clicks or 0), int(leads or 0)]
+                total = [a + b for a, b in zip(total, vals, strict=True)]
+                out.append(_line(str(d), vals, str(int(reach or 0))))
+            out.append(_line("Total", total, "-"))
+            cfg = conn.execute(select(MetaAdsSettings.__table__).where(
+                MetaAdsSettings.connection_id == int(p["published"]["connection_id"]))).first()
+            exp = p["published"].get("experiment")
+            out += _stage(exp) if exp else _can_act(p["published"], cfg, int(total[2]),
+                                                    int(total[3]), settings)  # fmt: skip
+    return "\n".join(out)
+
+
+def _stage(exp: dict[str, Any]) -> list[str]:
+    """Where a two-stage experiment (meta_experiment) stands."""
+    sw = exp.get("switched")
+    if not sw:
+        return ["Stage 1: one ad set per poster; the switch comes when it ends"]
+    lines = [f"Stage 2: kept posters {', '.join(map(str, sw['winners']))} by {sw['by']} "
+             f"({sw['at'][:16]}); the optimizer moves budget between locations hourly"]
+    if moves := exp.get("moves"):
+        m = moves[-1]
+        lines.append(f"  last move {m['at'][:16]}: {m['A'] / 100:.0f} / {m['B'] / 100:.0f} a day")
+    return lines
+
+
+def _can_act(pub: dict[str, Any], cfg: Any, clicks: int, leads: int,
+             settings: Settings) -> list[str]:
+    """What stops the optimizer, known without asking Meta (its learning phase is read
+    when it runs)."""
+    per_set: dict[str, int] = {}
+    for ad in pub.get("ads") or []:
+        per_set[str(ad.get("ad_set"))] = per_set.get(str(ad.get("ad_set")), 0) + 1
+    single = [n for n, k in per_set.items() if k < 2]
+    budget, cap = int(pub.get("daily_budget") or 0), int(cfg.daily_cap if cfg else 0)
+    n, days = settings.reasoning.min_events, settings.reasoning.period_days
+    enough = clicks >= 2 * n or leads >= 2 * n
+    return ["Can the optimizer act?",
+            "  pause an ad: " + (f"no, '{single[0]}' has 1 ad (it never pauses the last one)"
+                                 if single else "yes, an ad that spends without results"),
+            "  raise the budget: " + (
+                f"no, the budget {budget / 100:.2f}/day is at the cap {cap / 100:.2f}"
+                if budget >= cap else f"yes, toward the cap {cap / 100:.2f}/day"),
+            "  target cost per lead: " + (f"{cfg.target_cpa / 100:.2f}"
+                                          if cfg and cfg.target_cpa else "not set"),
+            f"  compare results: {'maybe' if enough else 'no'}, {clicks} link clicks and "
+            f"{leads} leads so far; it needs {n}+ of each in two {days}-day periods",
+            "  Meta's learning phase: an ad set still learning is left alone",
+            "  auto-apply: " + ("kill switch on" if cfg and cfg.kill else "on"
+                                if cfg and cfg.auto_apply else "off (proposals wait for a person)")]
+
+
+def _line(label: str, vals: list[Any], reach: str) -> str:
+    spend, shown, clicks, leads = vals
+    cpl = f"{spend / leads:.2f}" if leads else "-"
+    return (f"{label:<11}{spend:>9.2f}{int(shown):>8}{reach:>9}{int(clicks):>8}"
+            f"{int(leads):>7}{cpl:>11}")
+
+
+async def _pull_leads(engine: Engine, settings: Settings, organization_id: int,
+                      transport: httpx.AsyncBaseTransport | None) -> bool:
+    """Pull every connected account's leads; whether every pull worked."""
+    from .meta_run import pull_leads  # meta_run imports this module
+
+    ok = True
+    for row in await run_in_threadpool(stored, engine, organization_id):
+        if row.account_kind == KIND and row.status == "connected":
+            got = await pull_leads(engine, settings, organization_id, row.id, transport)
+            if got["notes"]:
+                ok = False
+                log.warning("meta_ads.leads_failed", extra={"organization_id": organization_id,
+                                                            "notes": got["notes"]})  # fmt: skip
+    return ok
 
 
 # -- conversion event ----------------------------------------------------------------------

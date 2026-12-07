@@ -31,6 +31,7 @@ dependencies = [
 gtm-crawl = "gtm_crawler.cli:main"
 gtm-worker = "gtm_crawler.worker:main"
 gtm-api = "gtm_crawler.api:main"
+gtm-ads = "gtm_crawler.ads_wizard:main"
 gtm-market = "gtm_crawler.market.runner:main"
 
 [project.optional-dependencies]

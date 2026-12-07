@@ -604,7 +604,7 @@ class IntegrationsSettings:
     google_client_secret: Secret = Secret("")
     linkedin_client_id: str = ""
     linkedin_client_secret: Secret = Secret("")
-    graph_version: str = "v21.0"
+    graph_version: str = "v26.0"
     linkedin_version: str = "202411"
     timeout: float = 20.0
 
